@@ -1,0 +1,2436 @@
+//! Application state: what the server reports, what the person does, and the
+//! requests that connect the two.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::term::TermMode;
+use anyhow::{Result, anyhow};
+use base64::Engine;
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::{Position, Rect};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::agents::{self, Agents, LAUNCHABLE, SESSION_PREFIX, State};
+use crate::keys::{self, Action, Direction};
+use crate::layout::{Border, PlacedLayer, SessionView, Window, centered, inner};
+use crate::overlay::{
+    Confirm, ConfirmAction, LaunchMenu, Overlay, Picker, PickerKind, PickerRow, Prompt,
+    PromptOutcome, PromptPurpose,
+};
+use crate::pane::{CopyOutcome, Pane, preview_term};
+use crate::proto::{Connection, ControlMessage, StreamItem};
+use crate::ui;
+
+const MESSAGE_TIME: Duration = Duration::from_millis(1500);
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const ANIMATION_INTERVAL: Duration = Duration::from_millis(250);
+const RESIZE_STEP: i32 = 5;
+const WHEEL_LINES: i32 = 5;
+const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
+const SHELL: &str = "com.superlogical.terminal.shell";
+
+/// Agent popups use tmux-argos' default size.
+const AGENT_POPUP: (u16, u16) = (90, 90);
+const PI_POPUP: (u16, u16) = (68, 95);
+const PI_SESSION: &str = "agent-pi-alyn";
+const PI_DIRECTORY: &str = "workspace/alyn";
+
+pub enum Message {
+    Control(ControlMessage),
+    Notice(String),
+    Attached {
+        view: SessionView,
+        popup: Option<(u16, u16)>,
+    },
+    OpenFailed(String),
+    View(SessionView),
+    Sessions(Vec<(String, String)>),
+    Snapshot {
+        block_id: String,
+        generation: u64,
+        request: u64,
+        content: Option<String>,
+    },
+    Inspected {
+        session_id: String,
+        block_id: String,
+        process: Value,
+        status: Value,
+    },
+    Preview {
+        block_id: String,
+        content: String,
+        columns: usize,
+        rows: usize,
+    },
+    Reconnected(Result<Connection>),
+}
+
+/// Terminal output, on its own bounded channel so that a flood of it slows the
+/// stream down instead of filling memory.
+pub struct Output {
+    pub block_id: String,
+    pub generation: u64,
+    pub items: Vec<StreamItem>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Hit {
+    Window(String),
+    AgentLauncher,
+    AgentPicker,
+    Detach,
+    Row(usize),
+}
+
+/// A session on screen: the main one, or one in a popup above it.
+pub struct ViewState {
+    pub session: SessionView,
+    pub popup: Option<(u16, u16)>,
+    pub frame: Option<Rect>,
+    pub content: Rect,
+    pub status_line: Rect,
+    pub placed: Vec<PlacedLayer>,
+    /// Take over blocks another client owns, so they get this terminal's size.
+    claim: bool,
+    last_window: Option<String>,
+    last_blocks: HashMap<String, String>,
+}
+
+enum Drag {
+    Border(Border),
+    Select {
+        block_id: String,
+        area: Rect,
+        from: (u16, u16),
+        moved: bool,
+    },
+    Forward {
+        block_id: String,
+        area: Rect,
+    },
+}
+
+pub struct App {
+    connection: Connection,
+    socket: PathBuf,
+    messages: mpsc::UnboundedSender<Message>,
+    output: mpsc::Sender<Output>,
+    pub area: Rect,
+    pub views: Vec<ViewState>,
+    pub panes: HashMap<String, Pane>,
+    pub agents: Agents,
+    pub overlay: Option<Overlay>,
+    pub prompt: Option<Prompt>,
+    pub confirm: Option<Confirm>,
+    pub message: Option<(String, Instant)>,
+    pub bells: HashSet<String>,
+    pub animation_frame: usize,
+    pub user: String,
+    pub host: String,
+    pub hits: Vec<(Rect, Hit)>,
+    sessions: Vec<(String, String)>,
+    directories: HashMap<String, String>,
+    prefix_pressed: bool,
+    drag: Option<Drag>,
+    copied: String,
+    outer_focused: bool,
+    reported_focus: Option<(String, String)>,
+    outer_title: String,
+    next_generation: u64,
+    next_poll: Instant,
+    next_animation: Instant,
+    connected: bool,
+    pub dirty: bool,
+    /// Set when the client should exit, with what to print afterwards.
+    pub exit: Option<String>,
+}
+
+impl App {
+    pub fn new(
+        connection: Connection,
+        socket: PathBuf,
+        messages: mpsc::UnboundedSender<Message>,
+        output: mpsc::Sender<Output>,
+        area: Rect,
+    ) -> Self {
+        let now = Instant::now();
+        let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .or_else(|_| std::fs::read_to_string("/etc/hostname"))
+            .unwrap_or_default();
+        let host = host
+            .trim()
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        Self {
+            connection,
+            socket,
+            messages,
+            output,
+            area,
+            views: Vec::new(),
+            panes: HashMap::new(),
+            agents: Agents::default(),
+            overlay: None,
+            prompt: None,
+            confirm: None,
+            message: None,
+            bells: HashSet::new(),
+            animation_frame: 0,
+            user: std::env::var("USER").unwrap_or_else(|_| "rex".to_string()),
+            host,
+            hits: Vec::new(),
+            sessions: Vec::new(),
+            directories: HashMap::new(),
+            prefix_pressed: false,
+            drag: None,
+            copied: String::new(),
+            outer_focused: true,
+            reported_focus: None,
+            outer_title: String::new(),
+            next_generation: 0,
+            next_poll: now,
+            next_animation: now,
+            connected: true,
+            dirty: true,
+            exit: None,
+        }
+    }
+
+    /// Subscribe to every session and show the first one.
+    pub async fn start(&mut self, session_id: &str) -> Result<()> {
+        let bootstrap = json!({"event_scope": "all", "attach_session_ids": []});
+        self.connection.call("session.bootstrap", bootstrap).await?;
+        self.refresh_sessions();
+        self.open(session_id.to_string(), None);
+        Ok(())
+    }
+
+    // ── Requests ────────────────────────────────────────────────────────────
+
+    /// Send a request whose only visible result is an error.
+    fn fire(&self, method: &str, payload: Value) {
+        let call = self.connection.call(method, payload);
+        let messages = self.messages.clone();
+        tokio::spawn(async move {
+            if let Err(error) = call.await {
+                let _ = messages.send(Message::Notice(error.to_string()));
+            }
+        });
+    }
+
+    /// Run a request in the background and turn its outcome into a message.
+    fn background<F>(&self, work: impl FnOnce(Connection) -> F)
+    where
+        F: Future<Output = Result<Option<Message>>> + Send + 'static,
+    {
+        let work = work(self.connection.clone());
+        let messages = self.messages.clone();
+        tokio::spawn(async move {
+            match work.await {
+                Ok(None) => {}
+                Ok(Some(message)) => drop(messages.send(message)),
+                Err(error) => drop(messages.send(Message::Notice(error.to_string()))),
+            }
+        });
+    }
+
+    fn refresh_sessions(&self) {
+        self.background(|connection| async move {
+            Ok(Some(Message::Sessions(list_sessions(&connection).await?)))
+        });
+    }
+
+    fn refresh_view(&self, session_id: &str) {
+        let request = json!({"session_id": session_id});
+        self.background(|connection| async move {
+            // The session can end at any time; its own event reports that.
+            let Ok(view) = connection.call("session.view", request).await else {
+                return Ok(None);
+            };
+            Ok(Some(Message::View(serde_json::from_value(view)?)))
+        });
+    }
+
+    fn open(&self, session_id: String, popup: Option<(u16, u16)>) {
+        tokio::spawn(attach(
+            self.connection.clone(),
+            self.messages.clone(),
+            session_id,
+            popup,
+        ));
+    }
+
+    /// Create a session and open it.
+    fn create_session(
+        &self,
+        label: Option<String>,
+        command: Option<Vec<String>>,
+        directory: Option<String>,
+        popup: Option<(u16, u16)>,
+    ) {
+        let from = self.focused();
+        let messages = self.messages.clone();
+        let connection = self.connection.clone();
+        tokio::spawn(async move {
+            let directory = match (directory, from) {
+                (Some(directory), _) => Some(directory),
+                (None, Some((session, block))) => {
+                    working_directory(&connection, &session, &block).await
+                }
+                (None, None) => None,
+            };
+            let mut request = json!({
+                "initial_windows": [{"layout": shell_layout(command, directory)}],
+            });
+            if let Some(label) = label {
+                request["label"] = label.into();
+            }
+            match connection.call("session.create", request).await {
+                Ok(reply) => {
+                    let session_id = reply["session_id"].as_str().unwrap_or_default().to_string();
+                    attach(connection, messages, session_id, popup).await;
+                }
+                Err(error) => drop(messages.send(Message::Notice(error.to_string()))),
+            }
+        });
+    }
+
+    /// Learn what a terminal runs, where, and what status it reports.
+    fn inspect(&self, session_id: &str, block_id: &str) {
+        let (session_id, block_id) = (session_id.to_string(), block_id.to_string());
+        self.background(|connection| async move {
+            let process = connection.terminal_call(&session_id, &block_id, "process", json!({}));
+            let status =
+                connection.terminal_call(&session_id, &block_id, "program_status", json!({}));
+            // A terminal can close while it is being asked.
+            let (Ok(process), Ok(status)) = (process.await, status.await) else {
+                return Ok(None);
+            };
+            Ok(Some(Message::Inspected {
+                session_id,
+                block_id,
+                process,
+                status,
+            }))
+        });
+    }
+
+    fn inspect_session(&self, session_id: &str) {
+        let messages = self.messages.clone();
+        let session_id = session_id.to_string();
+        let list = self
+            .connection
+            .call("session.list_blocks", json!({"session_id": session_id}));
+        let connection = self.connection.clone();
+        tokio::spawn(async move {
+            let Ok(reply) = list.await else { return };
+            for block in reply["blocks"].as_array().into_iter().flatten() {
+                if block["creator_name"] != TERMINAL_CREATOR {
+                    continue;
+                }
+                let block_id = block["block_id"].as_str().unwrap_or_default().to_string();
+                let process =
+                    connection.terminal_call(&session_id, &block_id, "process", json!({}));
+                let status =
+                    connection.terminal_call(&session_id, &block_id, "program_status", json!({}));
+                if let (Ok(process), Ok(status)) = (process.await, status.await) {
+                    let session_id = session_id.clone();
+                    let _ = messages.send(Message::Inspected {
+                        session_id,
+                        block_id,
+                        process,
+                        status,
+                    });
+                }
+            }
+        });
+    }
+
+    // ── State helpers ───────────────────────────────────────────────────────
+
+    fn top(&self) -> Option<&ViewState> {
+        self.views.last()
+    }
+
+    /// The session and block that typing goes to.
+    fn focused(&self) -> Option<(String, String)> {
+        let session = &self.top()?.session;
+        Some((
+            session.session_id.clone(),
+            session.focused_block()?.to_string(),
+        ))
+    }
+
+    fn view_mut(&mut self, session_id: &str) -> Option<&mut ViewState> {
+        self.views
+            .iter_mut()
+            .find(|view| view.session.session_id == session_id)
+    }
+
+    fn is_visible(&self, block_id: &str) -> bool {
+        self.views
+            .iter()
+            .flat_map(|view| &view.placed)
+            .any(|layer| layer.panes.iter().any(|(block, _)| block == block_id))
+    }
+
+    /// A tab shows its directory, as in statusline.conf, unless it was renamed.
+    pub fn window_name(&self, window: &Window) -> String {
+        let automatic = window
+            .label
+            .strip_prefix("Window ")
+            .is_some_and(|id| id.len() == 8 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        if !window.label.is_empty() && !automatic {
+            return window.label.clone();
+        }
+        let directory = window
+            .focused_block_id
+            .as_ref()
+            .and_then(|block| self.directories.get(block));
+        match directory {
+            Some(directory) => base_name(directory).to_string(),
+            None => "…".to_string(),
+        }
+    }
+
+    pub fn notice(&mut self, text: impl Into<String>) {
+        self.message = Some((text.into(), Instant::now() + MESSAGE_TIME));
+        self.dirty = true;
+    }
+
+    /// Fit every view to the terminal, then bring panes and sizes in line.
+    pub fn arrange(&mut self) {
+        self.dirty = true;
+        for view in &mut self.views {
+            let outer = match view.popup {
+                Some((width, height)) => {
+                    let frame = centered(self.area, width, height);
+                    view.frame = Some(frame);
+                    inner(frame)
+                }
+                None => {
+                    view.frame = None;
+                    self.area
+                }
+            };
+            let height = outer.height.saturating_sub(1);
+            view.content = Rect { height, ..outer };
+            view.status_line = Rect {
+                y: outer.y + height,
+                height: outer.height.min(1),
+                ..outer
+            };
+            let window = view.session.active_window();
+            view.placed = window
+                .map(|window| window.place(view.content))
+                .unwrap_or_default();
+        }
+
+        let known: HashSet<&str> = self
+            .views
+            .iter()
+            .flat_map(|view| view.session.blocks())
+            .map(|block| block.block_id.as_str())
+            .collect();
+        self.panes.retain(|block, _| known.contains(block.as_str()));
+
+        for index in 0..self.views.len() {
+            self.claim_visible(index);
+            let session_id = self.views[index].session.session_id.clone();
+            let visible: Vec<(String, Rect)> = self.views[index]
+                .placed
+                .iter()
+                .flat_map(|layer| layer.panes.clone())
+                .collect();
+            for (block_id, area) in visible {
+                self.show_pane(&session_id, &block_id, area);
+                self.agents.mark_seen(&block_id);
+            }
+            if let Some(active) = &self.views[index].session.active_window_id {
+                self.bells.remove(active);
+            }
+        }
+        self.report_focus();
+        self.update_outer_title();
+    }
+
+    fn claim_visible(&mut self, index: usize) {
+        let view = &mut self.views[index];
+        let claim = std::mem::take(&mut view.claim);
+        let own = &*self.connection.client_id;
+        let owner_of = |id: &String| {
+            let block = view.session.blocks().find(|block| &block.block_id == id)?;
+            block.owner.as_deref()
+        };
+        let wanted: Vec<&String> = view
+            .placed
+            .iter()
+            .flat_map(|layer| layer.panes.iter().map(|(block, _)| block))
+            .filter(|id| owner_of(id).is_none_or(|owner| claim && owner != own))
+            .collect();
+        if !wanted.is_empty() {
+            let request = json!({
+                "session_id": view.session.session_id, "block_ids": wanted, "mode": "take",
+            });
+            // A block can close while it is being claimed.
+            drop(self.connection.call("session.own_block", request));
+        }
+    }
+
+    fn show_pane(&mut self, session_id: &str, block_id: &str, area: Rect) {
+        if !self.panes.contains_key(block_id) {
+            self.next_generation += 1;
+            let generation = self.next_generation;
+            let stream = tokio::spawn(stream_pane(
+                self.connection.clone(),
+                self.output.clone(),
+                session_id.to_string(),
+                block_id.to_string(),
+                generation,
+            ));
+            let pane = Pane::new(session_id.to_string(), generation, stream);
+            self.panes.insert(block_id.to_string(), pane);
+            self.inspect(session_id, block_id);
+        }
+        let Some(pane) = self.panes.get_mut(block_id) else {
+            return;
+        };
+        let size = (area.width, area.height);
+        if area.is_empty() || pane.requested_size == Some(size) {
+            return;
+        }
+        pane.requested_size = Some(size);
+        let args = json!({"columns": size.0, "rows": size.1});
+        drop(
+            self.connection
+                .terminal_call(session_id, block_id, "resize", args),
+        );
+    }
+
+    /// Tell programs that asked for focus events which pane has the keyboard.
+    fn report_focus(&mut self) {
+        let focus = self.outer_focused.then(|| self.focused()).flatten();
+        if focus == self.reported_focus {
+            return;
+        }
+        for (target, action) in [(&self.reported_focus, "out"), (&focus, "in")] {
+            let Some((session_id, block_id)) = target else {
+                continue;
+            };
+            if self.panes.contains_key(block_id) {
+                self.block_event(session_id, block_id, "focus", json!({"action": action}));
+            }
+        }
+        self.reported_focus = focus;
+    }
+
+    fn block_event(&self, session_id: &str, block_id: &str, kind: &str, payload: Value) {
+        drop(self.connection.call(
+            "block.event",
+            json!({
+                "session_id": session_id, "block_id": block_id,
+                "event": {"type": kind, "payload": payload},
+            }),
+        ));
+    }
+
+    fn update_outer_title(&mut self) {
+        let title = self
+            .focused()
+            .and_then(|(_, block)| Some(self.panes.get(&block)?.title.clone()))
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| "rex".to_string());
+        if title != self.outer_title {
+            write_terminal(&format!("\x1b]2;{}\x1b\\", printable(&title)));
+            self.outer_title = title;
+        }
+    }
+
+    // ── Messages ────────────────────────────────────────────────────────────
+
+    pub fn handle_output(&mut self, output: Output) {
+        let Some(pane) = self.panes.get_mut(&output.block_id) else {
+            return;
+        };
+        if pane.generation != output.generation {
+            return;
+        }
+        for item in output.items {
+            pane.feed(item);
+        }
+        self.dirty |= self.is_visible(&output.block_id);
+    }
+
+    pub fn handle_message(&mut self, message: Message) {
+        match message {
+            Message::Control(ControlMessage::Event(event)) => self.handle_event(&event),
+            Message::Control(ControlMessage::Closed) => self.reconnect(),
+            Message::Reconnected(result) => self.reconnected(result),
+            Message::Notice(text) => self.notice(text),
+            Message::OpenFailed(text) => {
+                if self.views.is_empty() {
+                    self.exit = Some(text);
+                } else {
+                    self.notice(text);
+                }
+            }
+            Message::Attached { view, popup } => self.attached(view, popup),
+            Message::View(session) => self.view_changed(session),
+            Message::Sessions(sessions) => {
+                for (session_id, _) in &sessions {
+                    if !self.sessions.iter().any(|(known, _)| known == session_id) {
+                        self.inspect_session(session_id);
+                    }
+                }
+                self.sessions = sessions;
+                self.refresh_picker();
+                self.dirty = true;
+            }
+            Message::Snapshot {
+                block_id,
+                generation,
+                request,
+                content,
+            } => {
+                if let Some(pane) = self.panes.get_mut(&block_id)
+                    && pane.generation == generation
+                {
+                    pane.snapshot_arrived(request, content);
+                }
+            }
+            Message::Inspected {
+                session_id,
+                block_id,
+                process,
+                status,
+            } => {
+                let visible = self.is_visible(&block_id);
+                let foreground = process["foreground"]["cwd"].as_str();
+                if let Some(directory) = foreground.or(process["child"]["cwd"].as_str())
+                    && self.directories.get(&block_id).map(String::as_str) != Some(directory)
+                {
+                    self.directories
+                        .insert(block_id.clone(), directory.to_string());
+                    self.dirty = true;
+                }
+                let before = self.agents.summary(0);
+                self.agents
+                    .update(&session_id, &block_id, &process, &status, visible);
+                self.dirty |= before != self.agents.summary(0);
+                self.refresh_picker();
+            }
+            Message::Preview {
+                block_id,
+                content,
+                columns,
+                rows,
+            } => {
+                if let Some(Overlay::Picker(picker)) = &mut self.overlay
+                    && picker.current().and_then(|row| row.block_id.as_ref()) == Some(&block_id)
+                {
+                    picker.preview = Some((block_id, preview_term(&content, columns, rows)));
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn handle_event(&mut self, event: &Value) {
+        let payload = &event["payload"];
+        match event["type"].as_str() {
+            Some("session_created" | "session_moved") => self.refresh_sessions(),
+            Some("session_destroyed") => {
+                if let Some(session_id) = payload["session_id"].as_str() {
+                    self.session_gone(session_id);
+                }
+            }
+            Some("session_event") => {
+                let session_id = payload["session_id"].as_str().unwrap_or_default();
+                self.handle_session_event(session_id, &payload["event"]);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_session_event(&mut self, session_id: &str, event: &Value) {
+        let payload = &event["payload"];
+        let block_id = payload["block_id"].as_str().unwrap_or_default();
+        match event["type"].as_str() {
+            Some("session_view_changed") => {
+                let revision = payload["revision"].as_u64().unwrap_or(0);
+                let stale = self
+                    .view_mut(session_id)
+                    .is_some_and(|view| revision > view.session.revision);
+                if stale {
+                    self.refresh_view(session_id);
+                }
+            }
+            Some("session_label_changed") => {
+                self.refresh_sessions();
+                if self.view_mut(session_id).is_some() {
+                    self.refresh_view(session_id);
+                }
+            }
+            Some("block_created") => self.inspect(session_id, block_id),
+            Some("block_closed") => {
+                self.agents.by_block.remove(block_id);
+                self.directories.remove(block_id);
+                self.refresh_picker();
+                self.dirty = true;
+            }
+            Some("block_event") if payload["creator_name"] == TERMINAL_CREATOR => {
+                let name = payload["name"].as_str().unwrap_or_default();
+                self.handle_terminal_event(session_id, block_id, name, &payload["payload"]);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_terminal_event(
+        &mut self,
+        session_id: &str,
+        block_id: &str,
+        name: &str,
+        event: &Value,
+    ) {
+        match name {
+            "process_changed" | "program_status_changed" | "program_status_removed" => {
+                self.inspect(session_id, block_id);
+            }
+            "title_changed" => {
+                if let Some(pane) = self.panes.get_mut(block_id) {
+                    pane.title = event["title"].as_str().unwrap_or_default().to_string();
+                    self.update_outer_title();
+                }
+            }
+            "bell" => {
+                let window = self
+                    .views
+                    .iter()
+                    .flat_map(|view| &view.session.windows)
+                    .find(|window| window.blocks().any(|block| block.block_id == block_id));
+                if let Some(window) = window {
+                    let window_id = window.window_id.clone();
+                    write_terminal("\x07");
+                    if !self.is_visible(block_id) {
+                        self.bells.insert(window_id);
+                        self.dirty = true;
+                    }
+                }
+            }
+            "clipboard_written" if self.is_visible(block_id) => {
+                if let Some(text) = event["text"].as_str() {
+                    write_terminal(&osc52(text));
+                }
+            }
+            "desktop_notification" => {
+                let title = printable(event["title"].as_str().unwrap_or_default());
+                let body = printable(event["body"].as_str().unwrap_or_default());
+                write_terminal(&format!(
+                    "\x1b]777;notify;{};{body}\x1b\\",
+                    title.replace(';', ",")
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    fn attached(&mut self, session: SessionView, popup: Option<(u16, u16)>) {
+        let already_main = self
+            .views
+            .first()
+            .is_some_and(|view| view.session.session_id == session.session_id);
+        if popup.is_some() && already_main {
+            return;
+        }
+        if popup.is_none() {
+            self.close_views_from(0);
+        } else {
+            self.close_views_from(1);
+        }
+        self.views.push(ViewState {
+            session,
+            popup,
+            frame: None,
+            content: Rect::default(),
+            status_line: Rect::default(),
+            placed: Vec::new(),
+            claim: true,
+            last_window: None,
+            last_blocks: HashMap::new(),
+        });
+        self.drag = None;
+        self.next_poll = Instant::now();
+        self.arrange();
+    }
+
+    /// Drop views and detach from their sessions, which gives up their blocks so
+    /// that another client's size applies again.
+    fn close_views_from(&mut self, index: usize) {
+        for view in self.views.drain(index.min(self.views.len())..) {
+            drop(self.connection.call(
+                "session.detach",
+                json!({"session_id": view.session.session_id}),
+            ));
+        }
+    }
+
+    fn close_popup(&mut self) {
+        self.close_views_from(1);
+        self.drag = None;
+        self.arrange();
+    }
+
+    fn view_changed(&mut self, session: SessionView) {
+        let session_id = session.session_id.clone();
+        let Some(view) = self.view_mut(&session_id) else {
+            return;
+        };
+        if session.revision < view.session.revision {
+            return;
+        }
+        if session.windows.is_empty() {
+            // A tmux session ends with its last window; a Rex session stays, so
+            // end it here.
+            if !view.session.windows.is_empty() {
+                drop(
+                    self.connection
+                        .call("session.destroy", json!({"session_id": session_id})),
+                );
+            }
+            return;
+        }
+        if session.active_window_id != view.session.active_window_id {
+            view.last_window = view.session.active_window_id.clone();
+            view.claim = true;
+        }
+        for window in &view.session.windows {
+            let now = session
+                .windows
+                .iter()
+                .find(|other| other.window_id == window.window_id);
+            if let (Some(now), Some(before)) = (now, &window.focused_block_id)
+                && now.focused_block_id.as_ref() != Some(before)
+            {
+                view.last_blocks
+                    .insert(window.window_id.clone(), before.clone());
+            }
+        }
+        view.session = session;
+        self.arrange();
+    }
+
+    fn session_gone(&mut self, session_id: &str) {
+        self.sessions.retain(|(id, _)| id != session_id);
+        self.agents
+            .by_block
+            .retain(|_, agent| agent.session_id != session_id);
+        self.refresh_picker();
+        self.dirty = true;
+        let Some(index) = self
+            .views
+            .iter()
+            .position(|view| view.session.session_id == session_id)
+        else {
+            return;
+        };
+        let ended = self.views.remove(index);
+        if index > 0 {
+            self.arrange();
+            return;
+        }
+        self.close_views_from(0);
+        let next = self
+            .sessions
+            .iter()
+            .find(|(_, label)| !label.starts_with(SESSION_PREFIX));
+        match next {
+            Some((next, _)) if ended.popup.is_none() => {
+                self.open(next.clone(), None);
+            }
+            _ => self.exit = Some("[exited]".to_string()),
+        }
+    }
+
+    fn reconnect(&mut self) {
+        self.connected = false;
+        self.message = Some((
+            "Rex server connection lost, reconnecting…".to_string(),
+            Instant::now() + Duration::from_secs(60),
+        ));
+        self.dirty = true;
+        let socket = self.socket.clone();
+        let messages = self.messages.clone();
+        tokio::spawn(async move {
+            let mut result = Err(anyhow!("not tried"));
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                result = open_connection(&socket, &messages).await;
+                if result.is_ok() {
+                    break;
+                }
+            }
+            let _ = messages.send(Message::Reconnected(result));
+        });
+    }
+
+    fn reconnected(&mut self, result: Result<Connection>) {
+        let connection = match result {
+            Ok(connection) => connection,
+            Err(_) => {
+                self.exit = Some("[lost server]".to_string());
+                return;
+            }
+        };
+        self.connection = connection;
+        self.connected = true;
+        self.message = None;
+        self.panes.clear();
+        self.sessions.clear();
+        self.reported_focus = None;
+        let showing = self
+            .views
+            .first()
+            .map(|view| view.session.session_id.clone());
+        self.views.clear();
+        self.dirty = true;
+        let bootstrap = json!({"event_scope": "all", "attach_session_ids": []});
+        drop(self.connection.call("session.bootstrap", bootstrap));
+        self.refresh_sessions();
+        let connection = self.connection.clone();
+        let messages = self.messages.clone();
+        tokio::spawn(async move {
+            // A restarted server restores sessions with their old IDs.
+            let sessions = list_sessions(&connection).await.unwrap_or_default();
+            let kept = sessions.iter().find(|(id, _)| Some(id) == showing.as_ref());
+            let target = kept.or(sessions.first()).map(|(id, _)| id.clone());
+            attach(connection, messages, target.unwrap_or_default(), None).await;
+        });
+    }
+
+    // ── Time ────────────────────────────────────────────────────────────────
+
+    pub fn next_deadline(&self) -> Instant {
+        let mut deadline = self.next_poll;
+        if self.agents.any_working() {
+            deadline = deadline.min(self.next_animation);
+        }
+        if let Some((_, until)) = &self.message {
+            deadline = deadline.min(*until);
+        }
+        self.panes
+            .values()
+            .filter_map(Pane::next_deadline)
+            .fold(deadline, Instant::min)
+    }
+
+    pub fn tick(&mut self) {
+        let now = Instant::now();
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|(_, until)| *until <= now)
+        {
+            self.message = None;
+            self.dirty = true;
+        }
+        if self.agents.any_working() && self.next_animation <= now {
+            self.next_animation = now + ANIMATION_INTERVAL;
+            self.animation_frame = self.animation_frame.wrapping_add(1);
+            self.dirty = true;
+        }
+        if !self.connected {
+            self.next_poll = now + POLL_INTERVAL;
+            return;
+        }
+        let mut requests = Vec::new();
+        for (block_id, pane) in &mut self.panes {
+            if pane.next_deadline().is_none_or(|deadline| deadline > now) {
+                continue;
+            }
+            pane.end_overdue_update(now);
+            if let Some(request) = pane.poll_sync(now) {
+                requests.push((
+                    pane.session_id.clone(),
+                    block_id.clone(),
+                    pane.generation,
+                    request,
+                ));
+            }
+            self.dirty = true;
+        }
+        for (session_id, block_id, generation, request) in requests {
+            self.background(|connection| async move {
+                let content = connection.snapshot(&session_id, &block_id).await.ok();
+                Ok(Some(Message::Snapshot {
+                    block_id,
+                    generation,
+                    request,
+                    content,
+                }))
+            });
+        }
+        if self.next_poll <= now {
+            self.next_poll = now + POLL_INTERVAL;
+            // A shell's `cd` sends no event, so tab names need a poll.
+            for view in &self.views {
+                for window in &view.session.windows {
+                    if let Some(block) = &window.focused_block_id {
+                        self.inspect(&view.session.session_id, block);
+                    }
+                }
+            }
+            self.request_preview();
+            if matches!(&self.overlay, Some(Overlay::Picker(picker)) if picker.kind == PickerKind::Agents)
+            {
+                self.refresh_picker();
+            }
+        }
+    }
+
+    // ── Input ───────────────────────────────────────────────────────────────
+
+    pub fn handle_input(&mut self, event: Event) {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::Paste(text) => self.handle_paste(&text),
+            Event::Resize(width, height) => {
+                self.area = Rect::new(0, 0, width, height);
+                self.claim_all();
+                self.arrange();
+            }
+            Event::FocusGained => {
+                self.outer_focused = true;
+                self.claim_all();
+                self.arrange();
+            }
+            Event::FocusLost => {
+                self.outer_focused = false;
+                self.report_focus();
+            }
+            _ => {}
+        }
+    }
+
+    fn claim_all(&mut self) {
+        for view in &mut self.views {
+            view.claim = true;
+        }
+    }
+
+    fn handle_paste(&mut self, text: &str) {
+        if let Some(prompt) = &mut self.prompt {
+            prompt.insert(text);
+            self.dirty = true;
+        } else if let Some(Overlay::Picker(picker)) = &mut self.overlay {
+            picker.query.insert(text);
+            picker.selected = 0;
+            self.request_preview();
+            self.dirty = true;
+        } else if self.overlay.is_none() && self.confirm.is_none() {
+            self.paste(text);
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        let Some((session_id, block_id)) = self.focused() else {
+            return;
+        };
+        self.leave_copy_mode(&block_id);
+        self.block_event(&session_id, &block_id, "paste", json!({"text": text}));
+    }
+
+    fn leave_copy_mode(&mut self, block_id: &str) {
+        if let Some(pane) = self.panes.get_mut(block_id)
+            && pane.in_copy_mode()
+        {
+            pane.leave_copy_mode();
+            self.dirty = true;
+        }
+    }
+
+    fn handle_key(&mut self, event: KeyEvent) {
+        if !self.connected {
+            if keys::normalize(event) == (KeyCode::Char('c'), KeyModifiers::CONTROL) {
+                self.exit = Some("[lost server]".to_string());
+            }
+            return;
+        }
+        if self.message.take().is_some() {
+            self.dirty = true;
+        }
+        if let Some(confirm) = self.confirm.take() {
+            self.dirty = true;
+            if matches!(event.code, KeyCode::Char('y' | 'Y')) {
+                self.confirmed(confirm.action);
+            }
+            return;
+        }
+        if self.prompt.is_some() {
+            self.prompt_key(event);
+            return;
+        }
+        if self.overlay.is_some() {
+            self.overlay_key(event);
+            return;
+        }
+        if std::mem::take(&mut self.prefix_pressed) {
+            if let Some(action) = keys::lookup(event, true) {
+                self.perform(action);
+            }
+            return;
+        }
+        if keys::is_prefix(event) {
+            self.prefix_pressed = true;
+            return;
+        }
+        if let Some(action) = keys::lookup(event, false) {
+            self.perform(action);
+            return;
+        }
+        let Some((_, block_id)) = self.focused() else {
+            return;
+        };
+        if self.panes.get(&block_id).is_some_and(Pane::in_copy_mode) {
+            self.copy_mode_key(&block_id, event);
+            return;
+        }
+        self.send_key(event);
+    }
+
+    /// Type a key. The server picks the focused block itself, in order with the
+    /// layout changes before it, so a key typed right after a split reaches the
+    /// new pane.
+    fn send_key(&mut self, event: KeyEvent) {
+        let Some(key) = keys::to_rex(event) else {
+            return;
+        };
+        let own = self.connection.client_id.clone();
+        let Some(view) = self.views.last_mut() else {
+            return;
+        };
+        let focused = view.session.focused_block();
+        let taken_over = view.session.blocks().any(|block| {
+            Some(block.block_id.as_str()) == focused
+                && block.owner.as_deref().is_some_and(|owner| owner != &*own)
+        });
+        let session_id = view.session.session_id.clone();
+        if taken_over {
+            view.claim = true;
+            self.arrange();
+        }
+        drop(
+            self.connection
+                .call("client.key", json!({"session_id": session_id, "key": key})),
+        );
+    }
+
+    fn copy_mode_key(&mut self, block_id: &str, event: KeyEvent) {
+        self.dirty = true;
+        let Some(pane) = self.panes.get_mut(block_id) else {
+            return;
+        };
+        match pane.copy_mode_key(event) {
+            CopyOutcome::None => {}
+            CopyOutcome::Copy(text) => self.copy(text),
+            CopyOutcome::SearchPrompt { forward } => {
+                let label = if forward {
+                    "(search down) "
+                } else {
+                    "(search up) "
+                };
+                self.prompt = Some(Prompt::new(label, "", PromptPurpose::Search { forward }));
+            }
+            CopyOutcome::NotFound => self.notice("No match"),
+        }
+    }
+
+    /// Copy like tmux with `set-clipboard on` and `copy-command wl-copy`.
+    fn copy(&mut self, text: String) {
+        write_terminal(&osc52(&text));
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            let child = std::process::Command::new("wl-copy")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            // Without wl-copy, the escape sequence above still did the job.
+            if let Ok(mut child) = child {
+                let text = text.clone();
+                std::thread::spawn(move || {
+                    if let Some(mut input) = child.stdin.take() {
+                        let _ = input.write_all(text.as_bytes());
+                    }
+                    let _ = child.wait();
+                });
+            }
+        }
+        self.copied = text;
+    }
+
+    fn prompt_key(&mut self, event: KeyEvent) {
+        self.dirty = true;
+        let Some(prompt) = &mut self.prompt else {
+            return;
+        };
+        match prompt.key(event) {
+            PromptOutcome::Editing => return,
+            PromptOutcome::Cancelled => {
+                self.prompt = None;
+                return;
+            }
+            PromptOutcome::Submitted => {}
+        }
+        let Some(prompt) = self.prompt.take() else {
+            return;
+        };
+        let text: String = prompt.text.iter().collect();
+        match prompt.purpose {
+            PromptPurpose::RenameWindow {
+                session_id,
+                window_id,
+            } => {
+                self.fire(
+                    "session.set_window_label",
+                    json!({
+                        "session_id": session_id, "window_id": window_id, "label": text,
+                    }),
+                );
+            }
+            PromptPurpose::RenameSession { session_id } => {
+                self.fire(
+                    "session.set_label",
+                    json!({"session_id": session_id, "label": text}),
+                );
+            }
+            PromptPurpose::Search { forward } => {
+                let Some((_, block_id)) = self.focused() else {
+                    return;
+                };
+                let Some(pane) = self.panes.get_mut(&block_id) else {
+                    return;
+                };
+                if !text.is_empty() && !pane.start_search(&text, forward) {
+                    self.notice("No match");
+                }
+            }
+        }
+    }
+
+    fn overlay_key(&mut self, event: KeyEvent) {
+        self.dirty = true;
+        let (code, modifiers) = keys::normalize(event);
+        let control = modifiers.contains(KeyModifiers::CONTROL);
+        let toggles_picker = keys::lookup(event, false) == Some(Action::AgentPicker);
+        let help_page = usize::from(self.area.height / 2);
+        let Some(overlay) = &mut self.overlay else {
+            return;
+        };
+        match overlay {
+            Overlay::Help { scroll } => {
+                let last = ui::help_lines().len().saturating_sub(1);
+                *scroll = match code {
+                    KeyCode::Char('j') | KeyCode::Down => *scroll + 1,
+                    KeyCode::Char('k') | KeyCode::Up => scroll.saturating_sub(1),
+                    KeyCode::Char(' ' | 'd' | 'f') | KeyCode::PageDown => *scroll + help_page,
+                    KeyCode::Char('u' | 'b') | KeyCode::PageUp => scroll.saturating_sub(help_page),
+                    KeyCode::Char('g') => 0,
+                    KeyCode::Char('G') => last,
+                    KeyCode::Char('q') | KeyCode::Esc => {
+                        self.overlay = None;
+                        return;
+                    }
+                    _ => *scroll,
+                }
+                .min(last);
+            }
+            Overlay::LaunchMenu(menu) => match code {
+                KeyCode::Down | KeyCode::Char('j') => menu.selected += 1,
+                KeyCode::Char('n') if control => menu.selected += 1,
+                KeyCode::Up | KeyCode::Char('k') => menu.selected += LAUNCHABLE.len() - 1,
+                KeyCode::Char('p') if control => menu.selected += LAUNCHABLE.len() - 1,
+                KeyCode::Char(digit @ '1'..='9') => {
+                    self.launch_agent(digit as usize - '1' as usize);
+                    return;
+                }
+                KeyCode::Enter => {
+                    let selected = menu.selected;
+                    self.launch_agent(selected);
+                    return;
+                }
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.overlay = None;
+                    return;
+                }
+                KeyCode::Char('c') if control => {
+                    self.overlay = None;
+                    return;
+                }
+                _ => {}
+            },
+            Overlay::Picker(picker) => {
+                match code {
+                    _ if toggles_picker => {
+                        self.overlay = None;
+                        return;
+                    }
+                    KeyCode::Esc => {
+                        self.overlay = None;
+                        return;
+                    }
+                    KeyCode::Char('c' | 'g') if control => {
+                        self.overlay = None;
+                        return;
+                    }
+                    KeyCode::Down => picker.step(1),
+                    KeyCode::Up => picker.step(-1),
+                    KeyCode::Char('n' | 'j') if control => picker.step(1),
+                    KeyCode::Char('p' | 'k') if control => picker.step(-1),
+                    KeyCode::Char('x') if control => {
+                        self.kill_picked();
+                        return;
+                    }
+                    KeyCode::Char('r') if control => {
+                        self.kill_matched();
+                        return;
+                    }
+                    KeyCode::Enter => {
+                        self.open_picked();
+                        return;
+                    }
+                    _ => {
+                        let before = picker.query.text.len();
+                        picker.query.key(event);
+                        if picker.query.text.len() != before {
+                            picker.selected = 0;
+                        }
+                    }
+                }
+                self.request_preview();
+            }
+        }
+        if let Some(Overlay::LaunchMenu(menu)) = &mut self.overlay {
+            menu.selected %= LAUNCHABLE.len();
+        }
+    }
+
+    // ── Mouse ───────────────────────────────────────────────────────────────
+
+    fn pane_at(&self, position: Position) -> Option<(String, Rect)> {
+        let layers = self.top()?.placed.iter().rev();
+        for layer in layers {
+            let pane = layer.panes.iter().find(|(_, area)| area.contains(position));
+            if let Some(pane) = pane {
+                return Some(pane.clone());
+            }
+            if layer.frame.is_some_and(|frame| frame.contains(position)) {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn handle_mouse(&mut self, event: MouseEvent) {
+        let position = Position::new(event.column, event.row);
+        if self.prompt.is_some() || self.confirm.is_some() || !self.connected {
+            return;
+        }
+        if self.overlay.is_some() {
+            self.overlay_mouse(event, position);
+            return;
+        }
+        match event.kind {
+            MouseEventKind::Down(button) => self.mouse_down(event, button, position),
+            MouseEventKind::Drag(_) => self.mouse_drag(event),
+            MouseEventKind::Up(_) => self.mouse_up(event),
+            MouseEventKind::ScrollUp => self.mouse_wheel(event, position, WHEEL_LINES),
+            MouseEventKind::ScrollDown => self.mouse_wheel(event, position, -WHEEL_LINES),
+            MouseEventKind::Moved => {
+                if let Some((block_id, area)) = self.pane_at(position) {
+                    self.forward_mouse(event, &block_id, area, TermMode::MOUSE_MOTION);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn hit_at(&self, position: Position) -> Option<Hit> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(area, _)| area.contains(position))
+            .map(|(_, hit)| hit.clone())
+    }
+
+    fn overlay_mouse(&mut self, event: MouseEvent, position: Position) {
+        let row = match (event.kind, self.hit_at(position)) {
+            (MouseEventKind::Down(MouseButton::Left), Some(Hit::Row(row))) => Some(row),
+            _ => None,
+        };
+        let step = match event.kind {
+            MouseEventKind::ScrollDown => 1,
+            MouseEventKind::ScrollUp => -1,
+            _ => 0,
+        };
+        self.dirty = true;
+        match &mut self.overlay {
+            Some(Overlay::LaunchMenu(_)) => {
+                if let Some(row) = row {
+                    self.launch_agent(row);
+                }
+            }
+            Some(Overlay::Picker(picker)) => {
+                if let Some(row) = row {
+                    // The first click selects and previews, the second opens.
+                    if picker.selected == row {
+                        self.open_picked();
+                        return;
+                    }
+                    picker.selected = row;
+                }
+                picker.step(step);
+                self.request_preview();
+            }
+            Some(Overlay::Help { scroll }) => {
+                let last = ui::help_lines().len() - 1;
+                *scroll = scroll.saturating_add_signed(step * 3).min(last);
+            }
+            None => {}
+        }
+    }
+
+    fn mouse_down(&mut self, event: MouseEvent, button: MouseButton, position: Position) {
+        self.drag = None;
+        if button == MouseButton::Left {
+            match self.hit_at(position) {
+                Some(Hit::Window(window_id)) => return self.focus_window(&window_id),
+                Some(Hit::AgentLauncher) => return self.perform(Action::AgentLauncher),
+                Some(Hit::AgentPicker) => return self.perform(Action::AgentPicker),
+                Some(Hit::Detach) => return self.perform(Action::Detach),
+                _ => {}
+            }
+        }
+        let Some((block_id, area)) = self.pane_at(position) else {
+            let borders = self.top().into_iter().flat_map(|view| &view.placed);
+            let border = borders
+                .flat_map(|layer| &layer.borders)
+                .find(|b| b.line.contains(position));
+            self.drag = border.cloned().map(Drag::Border);
+            return;
+        };
+        if let Some((session_id, focused)) = self.focused()
+            && focused != block_id
+        {
+            self.fire(
+                "session.focus_block",
+                json!({"session_id": session_id, "block_id": block_id}),
+            );
+        }
+        if self.forward_mouse(event, &block_id, area, TermMode::MOUSE_MODE) {
+            self.drag = Some(Drag::Forward { block_id, area });
+        } else if button == MouseButton::Left {
+            if let Some(pane) = self.panes.get_mut(&block_id) {
+                pane.term.selection = None;
+                self.dirty = true;
+            }
+            let from = (position.x - area.x, position.y - area.y);
+            self.drag = Some(Drag::Select {
+                block_id,
+                area,
+                from,
+                moved: false,
+            });
+        }
+    }
+
+    fn mouse_drag(&mut self, event: MouseEvent) {
+        match self.drag.take() {
+            None => {}
+            Some(Drag::Border(border)) => {
+                let vertical = border.direction == "vertical";
+                let position = i32::from(if vertical { event.row } else { event.column });
+                self.move_border(&border, position);
+                self.drag = Some(Drag::Border(border));
+            }
+            Some(Drag::Forward { block_id, area }) => {
+                let modes = TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION;
+                self.forward_mouse(event, &block_id, area, modes);
+                self.drag = Some(Drag::Forward { block_id, area });
+            }
+            Some(Drag::Select {
+                block_id,
+                area,
+                from,
+                moved,
+            }) => {
+                let to = relative(event, area);
+                let started = moved || to != from;
+                if started && let Some(pane) = self.panes.get_mut(&block_id) {
+                    // Past the top or bottom edge, scroll to reach more text.
+                    if event.row < area.y {
+                        pane.wheel(1);
+                    } else if event.row >= area.bottom() && pane.in_copy_mode() {
+                        pane.wheel(-1);
+                    }
+                    pane.mouse_select(from, to);
+                    self.dirty = true;
+                }
+                self.drag = Some(Drag::Select {
+                    block_id,
+                    area,
+                    from,
+                    moved: started,
+                });
+            }
+        }
+    }
+
+    fn mouse_up(&mut self, event: MouseEvent) {
+        match self.drag.take() {
+            Some(Drag::Forward { block_id, area }) => {
+                self.forward_mouse(event, &block_id, area, TermMode::MOUSE_MODE);
+            }
+            Some(Drag::Select {
+                block_id,
+                moved: true,
+                ..
+            }) => {
+                self.dirty = true;
+                let text = self.panes.get_mut(&block_id).and_then(Pane::take_selection);
+                if let Some(text) = text {
+                    self.copy(text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_wheel(&mut self, event: MouseEvent, position: Position, lines: i32) {
+        let Some((block_id, area)) = self.pane_at(position) else {
+            return;
+        };
+        if self.forward_mouse(event, &block_id, area, TermMode::MOUSE_MODE) {
+            return;
+        }
+        let Some(pane) = self.panes.get_mut(&block_id) else {
+            return;
+        };
+        let mode = *pane.term.mode();
+        if mode.contains(TermMode::ALT_SCREEN) && !pane.in_copy_mode() {
+            // Full-screen programs without mouse support scroll by arrow keys.
+            let arrow = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
+                (true, true) => "\x1bOA",
+                (true, false) => "\x1b[A",
+                (false, true) => "\x1bOB",
+                (false, false) => "\x1b[B",
+            };
+            let session_id = pane.session_id.clone();
+            self.write(&session_id, &block_id, &arrow.repeat(3));
+            return;
+        }
+        pane.wheel(lines);
+        self.dirty = true;
+    }
+
+    /// Pass a mouse event on if the program asked for one of `modes`.
+    fn forward_mouse(
+        &self,
+        event: MouseEvent,
+        block_id: &str,
+        area: Rect,
+        modes: TermMode,
+    ) -> bool {
+        let Some(pane) = self.panes.get(block_id) else {
+            return false;
+        };
+        let mode = *pane.term.mode();
+        if pane.in_copy_mode() || !mode.intersects(modes) {
+            return false;
+        }
+        let (column, row) = relative(event, area);
+        if let Some(report) =
+            keys::encode_mouse(event, column, row, mode.contains(TermMode::SGR_MOUSE))
+        {
+            self.write(&pane.session_id, block_id, &report);
+        }
+        true
+    }
+
+    fn write(&self, session_id: &str, block_id: &str, data: &str) {
+        drop(
+            self.connection
+                .terminal_call(session_id, block_id, "write", json!({"data": data})),
+        );
+    }
+
+    // ── Actions ─────────────────────────────────────────────────────────────
+
+    fn perform(&mut self, action: Action) {
+        let Some(view) = self.top() else { return };
+        let session_id = view.session.session_id.clone();
+        let label = view.session.label.clone();
+        let focused = view.session.focused_block().map(str::to_string);
+        let window = view.session.active_window().cloned();
+        let index = view.session.active_index();
+        match action {
+            Action::SendPrefix => {
+                self.send_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+            }
+            Action::ReloadConfig => self.background(|connection| async move {
+                let reply = connection.call("server.config_reload", json!({})).await?;
+                let problems = reply["diagnostics"].as_array().map_or(0, Vec::len);
+                Ok(Some(Message::Notice(match problems {
+                    0 => "Configuration reloaded".to_string(),
+                    count => format!(
+                        "Configuration reloaded with {count} problems: run `rex config check`"
+                    ),
+                })))
+            }),
+            Action::Help => {
+                self.overlay = Some(Overlay::Help { scroll: 0 });
+                self.dirty = true;
+            }
+            Action::Split { horizontal, full } => {
+                let (Some(window), Some(focused)) = (window, focused) else {
+                    return;
+                };
+                let root = window.tiled().and_then(|node| node.split.as_ref());
+                let anchor = match root {
+                    Some(split) if full => split.split_id.clone(),
+                    _ => focused.clone(),
+                };
+                let direction = if horizontal { "horizontal" } else { "vertical" };
+                self.background(|connection| async move {
+                    let directory = working_directory(&connection, &session_id, &focused).await;
+                    connection.call("session.new_split", json!({
+                        "session_id": session_id, "anchor_id": anchor, "direction": direction,
+                        "side": "after", "focus": true, "layout": shell_layout(None, directory),
+                    })).await?;
+                    Ok(None)
+                });
+            }
+            Action::KillPane => {
+                let Some(focused) = focused else { return };
+                self.close_block(&session_id, &focused);
+            }
+            Action::KillOtherPanes => {
+                let Some(window) = window else { return };
+                let block_ids: Vec<String> = window
+                    .blocks()
+                    .map(|block| block.block_id.clone())
+                    .filter(|block| Some(block) != focused.as_ref())
+                    .collect();
+                if !block_ids.is_empty() {
+                    let action = ConfirmAction::OtherPanes {
+                        session_id,
+                        block_ids,
+                    };
+                    self.ask("kill all other panes? (y/n) ", action);
+                }
+            }
+            Action::ZoomPane => self.fire("session.zoom_block", json!({"session_id": session_id})),
+            Action::LastPane => {
+                let last = window.and_then(|window| view.last_blocks.get(&window.window_id));
+                if let Some(last) = last {
+                    self.fire(
+                        "session.focus_block",
+                        json!({"session_id": session_id, "block_id": last}),
+                    );
+                }
+            }
+            Action::SwapPane { next } => {
+                let (Some(window), Some(focused)) = (window, focused) else {
+                    return;
+                };
+                let blocks: Vec<&str> = window
+                    .blocks()
+                    .map(|block| block.block_id.as_str())
+                    .collect();
+                let Some(at) = blocks.iter().position(|block| *block == focused) else {
+                    return;
+                };
+                let step = if next { 1 } else { blocks.len() - 1 };
+                let other = blocks[(at + step) % blocks.len()];
+                if other != focused {
+                    self.fire(
+                        "session.swap_blocks",
+                        json!({
+                            "session_id": session_id, "block_id": focused, "other_block_id": other,
+                        }),
+                    );
+                }
+            }
+            Action::Focus(direction) => self.fire(
+                "session.focus_direction",
+                json!({
+                    "session_id": session_id, "direction": direction.name(), "wrap": true,
+                }),
+            ),
+            Action::Resize(direction) => self.resize_pane(direction),
+            Action::RenameWindow => {
+                let Some(window) = window else { return };
+                let name = self.window_name(&window);
+                let purpose = PromptPurpose::RenameWindow {
+                    session_id,
+                    window_id: window.window_id,
+                };
+                self.prompt = Some(Prompt::new("(rename-window) ", &name, purpose));
+                self.dirty = true;
+            }
+            Action::RenameSession => {
+                let purpose = PromptPurpose::RenameSession { session_id };
+                self.prompt = Some(Prompt::new("(rename-session) ", &label, purpose));
+                self.dirty = true;
+            }
+            Action::NewWindow => self.new_window(None, None),
+            Action::Nvim => {
+                self.new_window(Some("nvim"), Some(vec!["nvim".into(), ".".into()]));
+            }
+            Action::KillWindow => {
+                let Some(window) = window else { return };
+                let question = format!("kill-window {}? (y/n) ", self.window_name(&window));
+                let window_id = window.window_id;
+                self.ask(
+                    &question,
+                    ConfirmAction::Window {
+                        session_id,
+                        window_id,
+                    },
+                );
+            }
+            Action::SelectWindow(number) => match view.session.windows.get(number) {
+                Some(window) => {
+                    let window_id = window.window_id.clone();
+                    self.focus_window(&window_id);
+                }
+                None => self.notice(format!("can't find window: {number}")),
+            },
+            Action::StepWindow(step) => {
+                let count = view.session.windows.len() as i32;
+                let Some(index) = index else { return };
+                let target = (index as i32 + step).rem_euclid(count) as usize;
+                let window_id = view.session.windows[target].window_id.clone();
+                self.focus_window(&window_id);
+            }
+            Action::LastWindow => {
+                if let Some(window_id) = view.last_window.clone() {
+                    self.focus_window(&window_id);
+                }
+            }
+            Action::SwapWindow(step) => {
+                let (Some(index), Some(window)) = (index, window) else {
+                    return;
+                };
+                let windows = &view.session.windows;
+                // `move_window` names the window to go in front of.
+                let before = match step {
+                    -1 if index > 0 => Some(windows[index - 1].window_id.clone()),
+                    1 if index + 1 < windows.len() => windows
+                        .get(index + 2)
+                        .map(|window| window.window_id.clone()),
+                    _ => return,
+                };
+                self.fire(
+                    "session.move_window",
+                    json!({
+                        "session_id": session_id, "window_id": window.window_id,
+                        "before_window_id": before,
+                    }),
+                );
+            }
+            Action::NewSession => self.create_session(None, None, None, None),
+            Action::KillSession => {
+                let question = format!("kill-session {label}? (y/n) ");
+                let session_ids = vec![session_id];
+                self.ask(
+                    &question,
+                    ConfirmAction::Sessions {
+                        session_ids,
+                        from_picker: false,
+                    },
+                );
+            }
+            Action::StepSession(step) => {
+                let count = self.sessions.len() as i32;
+                let at = self.sessions.iter().position(|(id, _)| *id == session_id);
+                if let Some(at) = at.filter(|_| count > 1) {
+                    let target = (at as i32 + step).rem_euclid(count) as usize;
+                    self.open(self.sessions[target].0.clone(), None);
+                }
+            }
+            Action::ChooseSession => self.open_picker(PickerKind::Sessions),
+            Action::ChooseWindow => self.open_picker(PickerKind::Windows),
+            Action::Detach => {
+                if self.views.len() > 1 {
+                    self.close_popup();
+                } else {
+                    self.exit = Some(format!("[detached (from session {label})]"));
+                }
+            }
+            Action::UndoClose => self.fire("client.undo_close", json!({})),
+            Action::CopyMode | Action::CopyModePageUp => {
+                let Some(pane) = focused.and_then(|block| self.panes.get_mut(&block)) else {
+                    return;
+                };
+                pane.enter_copy_mode();
+                if action == Action::CopyModePageUp {
+                    pane.copy_mode_key(KeyEvent::from(KeyCode::PageUp));
+                }
+                self.dirty = true;
+            }
+            Action::Paste => {
+                let text = self.copied.clone();
+                if !text.is_empty() {
+                    self.paste(&text);
+                }
+            }
+            Action::FileManager => {
+                let Some(focused) = focused else { return };
+                self.background(|connection| async move {
+                    let directory = working_directory(&connection, &session_id, &focused).await;
+                    std::process::Command::new("xdg-open")
+                        .arg(directory.unwrap_or_else(|| ".".to_string()))
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .map_err(|error| anyhow!("xdg-open: {error}"))?;
+                    Ok(None)
+                });
+            }
+            Action::HunkDiff => self.float(0.98, vec!["hunk".into(), "diff".into()]),
+            Action::FindFiles => {
+                let preview = "fzf --preview 'bat --style=numbers --color=always {}'";
+                self.float(0.95, vec!["bash".into(), "-lc".into(), preview.into()]);
+            }
+            Action::PiPopup => {
+                if self.popup_is_open() {
+                    return;
+                }
+                let existing = self.sessions.iter().find(|(_, label)| label == PI_SESSION);
+                match existing {
+                    Some((session, _)) => self.open(session.clone(), Some(PI_POPUP)),
+                    None => {
+                        let home = std::env::var("HOME").unwrap_or_default();
+                        self.create_session(
+                            Some(PI_SESSION.to_string()),
+                            Some(vec!["pi".to_string()]),
+                            Some(format!("{home}/{PI_DIRECTORY}")),
+                            Some(PI_POPUP),
+                        );
+                    }
+                }
+            }
+            Action::AgentPicker => self.open_picker(PickerKind::Agents),
+            Action::AgentLauncher => {
+                if !self.popup_is_open() {
+                    self.overlay = Some(Overlay::LaunchMenu(LaunchMenu { selected: 0 }));
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn popup_is_open(&mut self) -> bool {
+        let open = self.views.len() > 1;
+        if open {
+            self.notice("Agent popup already open");
+        }
+        open
+    }
+
+    fn focus_window(&self, window_id: &str) {
+        let Some(view) = self.top() else { return };
+        let request = json!({"session_id": view.session.session_id, "window_id": window_id});
+        self.fire("session.focus_window", request);
+    }
+
+    fn close_block(&self, session_id: &str, block_id: &str) {
+        self.fire(
+            "block.close",
+            json!({
+                "session_id": session_id, "block_id": block_id, "undoable": true,
+            }),
+        );
+    }
+
+    fn new_window(&self, label: Option<&str>, command: Option<Vec<String>>) {
+        let Some((session_id, block_id)) = self.focused() else {
+            return;
+        };
+        let label = label.map(str::to_string);
+        self.background(|connection| async move {
+            let directory = working_directory(&connection, &session_id, &block_id).await;
+            let mut request = json!({
+                "session_id": session_id, "layout": shell_layout(command, directory),
+            });
+            if let Some(label) = label {
+                request["window_label"] = label.into();
+            }
+            connection.call("session.new_window", request).await?;
+            Ok(None)
+        });
+    }
+
+    /// Run a command in a floating layer, the way `display-popup -E` does.
+    fn float(&self, size: f64, command: Vec<String>) {
+        let Some((session_id, block_id)) = self.focused() else {
+            return;
+        };
+        let margin = (1.0 - size) / 2.0;
+        self.background(|connection| async move {
+            let directory = working_directory(&connection, &session_id, &block_id).await;
+            connection
+                .call(
+                    "session.new_layer",
+                    json!({
+                        "session_id": session_id, "bounds": [margin, margin, size, size],
+                        "layout": shell_layout(Some(command), directory), "focus": true,
+                    }),
+                )
+                .await?;
+            Ok(None)
+        });
+    }
+
+    fn resize_pane(&self, direction: Direction) {
+        let Some(view) = self.top() else { return };
+        let Some(focused) = view.session.focused_block() else {
+            return;
+        };
+        let (axis, step) = match direction {
+            Direction::Left => ("horizontal", -RESIZE_STEP),
+            Direction::Right => ("horizontal", RESIZE_STEP),
+            Direction::Up => ("vertical", -RESIZE_STEP),
+            Direction::Down => ("vertical", RESIZE_STEP),
+        };
+        let layout = view
+            .session
+            .active_window()
+            .and_then(|window| window.layout_of(focused));
+        let Some(split) = layout.and_then(|layout| layout.resize_target(focused, axis)) else {
+            return;
+        };
+        let borders = view.placed.iter().flat_map(|layer| &layer.borders);
+        if let Some(border) = borders.into_iter().find(|border| border.split_id == split) {
+            self.move_border(border, border.position() + step);
+        }
+    }
+
+    fn move_border(&self, border: &Border, position: i32) {
+        let (Some(view), Some(ratio)) = (self.top(), border.ratio_at(position)) else {
+            return;
+        };
+        self.fire(
+            "session.resize_pane",
+            json!({
+                "session_id": view.session.session_id, "direction": border.direction,
+                "before_block_id": border.before_block, "after_block_id": border.after_block,
+                "ratio": ratio,
+            }),
+        );
+    }
+
+    fn ask(&mut self, question: &str, action: ConfirmAction) {
+        self.confirm = Some(Confirm {
+            question: question.to_string(),
+            action,
+        });
+        self.dirty = true;
+    }
+
+    fn confirmed(&mut self, action: ConfirmAction) {
+        match action {
+            ConfirmAction::OtherPanes {
+                session_id,
+                block_ids,
+            } => {
+                for block_id in block_ids {
+                    self.close_block(&session_id, &block_id);
+                }
+            }
+            ConfirmAction::Window {
+                session_id,
+                window_id,
+            } => {
+                self.fire(
+                    "session.close_window",
+                    json!({
+                        "session_id": session_id, "window_id": window_id, "undoable": true,
+                    }),
+                );
+            }
+            ConfirmAction::Sessions {
+                session_ids,
+                from_picker,
+            } => {
+                for session_id in session_ids {
+                    // An agent may have started working since the question.
+                    if !from_picker || !self.session_is_protected(&session_id) {
+                        self.destroy_session(&session_id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn destroy_session(&self, session_id: &str) {
+        self.fire(
+            "session.destroy",
+            json!({"session_id": session_id, "undoable": true}),
+        );
+    }
+
+    fn session_is_protected(&self, session_id: &str) -> bool {
+        self.agents.by_block.values().any(|agent| {
+            agent.session_id == session_id && matches!(agent.state, State::Working | State::Blocked)
+        })
+    }
+
+    // ── Agents and pickers ──────────────────────────────────────────────────
+
+    fn launch_agent(&mut self, index: usize) {
+        let Some(tool) = LAUNCHABLE.get(index) else {
+            return;
+        };
+        self.overlay = None;
+        let label = agents::next_label(tool, self.sessions.iter().map(|(_, label)| label.as_str()));
+        self.create_session(
+            Some(label),
+            Some(vec![tool.to_string()]),
+            None,
+            Some(AGENT_POPUP),
+        );
+    }
+
+    fn open_picker(&mut self, kind: PickerKind) {
+        self.overlay = Some(Overlay::Picker(Box::new(Picker::new(kind))));
+        self.refresh_picker();
+        if let Some(Overlay::Picker(picker)) = &mut self.overlay
+            && kind != PickerKind::Agents
+        {
+            let view = self.views.last().map(|view| &view.session);
+            let current = picker.rows.iter().position(|row| {
+                view.is_some_and(|view| {
+                    row.session_id == view.session_id
+                        && (row.window_id.is_none() || row.window_id == view.active_window_id)
+                })
+            });
+            picker.selected = current.unwrap_or(0);
+        }
+        self.request_preview();
+        self.dirty = true;
+    }
+
+    fn refresh_picker(&mut self) {
+        let Some(Overlay::Picker(picker)) = &self.overlay else {
+            return;
+        };
+        let rows = match picker.kind {
+            PickerKind::Agents => self.agent_rows(),
+            PickerKind::Sessions => self.session_rows(),
+            PickerKind::Windows => self.window_rows(),
+        };
+        if let Some(Overlay::Picker(picker)) = &mut self.overlay {
+            picker.set_rows(rows);
+            self.dirty = true;
+        }
+    }
+
+    fn agent_rows(&self) -> Vec<PickerRow> {
+        let label_of = |session_id: &str| {
+            let session = self.sessions.iter().find(|(id, _)| id == session_id);
+            session.map_or("", |(_, label)| label.as_str())
+        };
+        let mut agents: Vec<_> = self.agents.by_block.iter().collect();
+        agents.sort_by_key(|(block, agent)| (agent.state.rank(), agent.changed.elapsed(), *block));
+        let home = std::env::var("HOME").unwrap_or_default();
+        agents
+            .into_iter()
+            .map(|(block_id, agent)| {
+                let label = label_of(&agent.session_id);
+                let managed = label.strip_prefix(SESSION_PREFIX);
+                let path = match agent.cwd.strip_prefix(&home) {
+                    Some(rest) if !home.is_empty() => format!("~{rest}"),
+                    _ => agent.cwd.clone(),
+                };
+                PickerRow {
+                    text: format!(
+                        "{}  {:<9} {:<14} {:>4}  {path} — {}",
+                        agent.state.label(),
+                        managed.unwrap_or(&agent.tool),
+                        base_name(&agent.cwd),
+                        agents::humanize(agent.changed.elapsed().as_secs()),
+                        agent.state.description(),
+                    ),
+                    session_id: agent.session_id.clone(),
+                    window_id: None,
+                    block_id: Some(block_id.clone()),
+                    killable: managed.is_some(),
+                    protected: self.session_is_protected(&agent.session_id),
+                }
+            })
+            .collect()
+    }
+
+    fn session_rows(&self) -> Vec<PickerRow> {
+        let shown = self.top().map(|view| view.session.session_id.as_str());
+        self.sessions
+            .iter()
+            .map(|(session_id, label)| PickerRow {
+                text: format!(
+                    "{label}{}",
+                    if Some(session_id.as_str()) == shown {
+                        " (attached)"
+                    } else {
+                        ""
+                    }
+                ),
+                session_id: session_id.clone(),
+                window_id: None,
+                block_id: self.block_to_preview(session_id),
+                killable: true,
+                protected: self.session_is_protected(session_id),
+            })
+            .collect()
+    }
+
+    fn block_to_preview(&self, session_id: &str) -> Option<String> {
+        let view = self
+            .views
+            .iter()
+            .find(|view| view.session.session_id == session_id);
+        let focused = view
+            .and_then(|view| view.session.focused_block())
+            .map(str::to_string);
+        focused.or_else(|| {
+            let mut agents = self.agents.by_block.iter();
+            agents
+                .find(|(_, agent)| agent.session_id == session_id)
+                .map(|(block, _)| block.clone())
+        })
+    }
+
+    fn window_rows(&self) -> Vec<PickerRow> {
+        let Some(view) = self.top() else {
+            return Vec::new();
+        };
+        let session = &view.session;
+        session
+            .windows
+            .iter()
+            .enumerate()
+            .map(|(index, window)| PickerRow {
+                text: format!(
+                    "{index}: {} ({} panes)",
+                    self.window_name(window),
+                    window.blocks().count()
+                ),
+                session_id: session.session_id.clone(),
+                window_id: Some(window.window_id.clone()),
+                block_id: window.focused_block_id.clone(),
+                killable: true,
+                protected: false,
+            })
+            .collect()
+    }
+
+    fn request_preview(&mut self) {
+        let Some(Overlay::Picker(picker)) = &mut self.overlay else {
+            return;
+        };
+        let row = picker.current().cloned();
+        let shown = picker.preview.as_ref().map(|(block, _)| block);
+        if shown != row.as_ref().and_then(|row| row.block_id.as_ref()) {
+            picker.preview = None;
+        }
+        let Some(row) = row else { return };
+        self.background(|connection| async move {
+            // The preview is a convenience: a session that just ended has none.
+            let block_id = match row.block_id {
+                Some(block_id) => block_id,
+                None => match focused_block(&connection, &row.session_id).await {
+                    Some(block_id) => block_id,
+                    None => return Ok(None),
+                },
+            };
+            let size = connection
+                .terminal_call(&row.session_id, &block_id, "size", json!({}))
+                .await;
+            let content = connection.snapshot(&row.session_id, &block_id).await;
+            let (Ok(size), Ok(content)) = (size, content) else {
+                return Ok(None);
+            };
+            let cells = |name: &str| size[name].as_u64().unwrap_or(1) as usize;
+            let (columns, rows) = (cells("columns"), cells("rows"));
+            Ok(Some(Message::Preview {
+                block_id,
+                content,
+                columns,
+                rows,
+            }))
+        });
+    }
+
+    fn open_picked(&mut self) {
+        let Some(Overlay::Picker(picker)) = &self.overlay else {
+            return;
+        };
+        let Some(row) = picker.current().cloned() else {
+            return;
+        };
+        let kind = picker.kind;
+        self.overlay = None;
+        self.dirty = true;
+        if let Some(window_id) = row.window_id {
+            self.focus_window(&window_id);
+            return;
+        }
+        let main = self
+            .views
+            .first()
+            .map(|view| view.session.session_id.clone());
+        if kind == PickerKind::Agents {
+            if let Some(block_id) = &row.block_id {
+                self.agents.mark_seen(block_id);
+            }
+            if row.killable && main.as_ref() != Some(&row.session_id) {
+                self.open(row.session_id, Some(AGENT_POPUP));
+                return;
+            }
+            // An agent started by hand lives in an ordinary pane: go there.
+            self.fire(
+                "session.focus_block",
+                json!({
+                    "session_id": row.session_id, "block_id": row.block_id,
+                }),
+            );
+        }
+        if self.views.len() > 1 {
+            self.close_popup();
+        }
+        if main.as_ref() != Some(&row.session_id) {
+            self.open(row.session_id, None);
+        }
+    }
+
+    fn kill_picked(&mut self) {
+        let Some(Overlay::Picker(picker)) = &self.overlay else {
+            return;
+        };
+        let Some(row) = picker.current().cloned() else {
+            return;
+        };
+        if let Some(window_id) = row.window_id {
+            self.fire(
+                "session.close_window",
+                json!({
+                    "session_id": row.session_id, "window_id": window_id, "undoable": true,
+                }),
+            );
+        } else if row.killable {
+            self.destroy_session(&row.session_id);
+        } else if let Some(block_id) = &row.block_id {
+            // An agent in an ordinary pane gets Ctrl-C, not a closed pane.
+            self.write(&row.session_id, block_id, "\x03");
+        }
+    }
+
+    fn kill_matched(&mut self) {
+        let Some(Overlay::Picker(picker)) = &self.overlay else {
+            return;
+        };
+        if picker.kind != PickerKind::Agents {
+            return;
+        }
+        let matched: HashSet<String> = picker
+            .matches()
+            .into_iter()
+            .filter(|row| row.killable && !row.protected)
+            .map(|row| row.session_id.clone())
+            .collect();
+        if matched.is_empty() {
+            self.notice("No idle or finished agent sessions match");
+            return;
+        }
+        let question = format!("kill {} matched agent sessions? (y/n) ", matched.len());
+        let session_ids = matched.into_iter().collect();
+        self.ask(
+            &question,
+            ConfirmAction::Sessions {
+                session_ids,
+                from_picker: true,
+            },
+        );
+    }
+}
+
+// ── Background work ─────────────────────────────────────────────────────────
+
+/// Connect, passing the connection's events on as messages.
+pub async fn open_connection(
+    socket: &std::path::Path,
+    messages: &mpsc::UnboundedSender<Message>,
+) -> Result<Connection> {
+    let (sender, mut events) = mpsc::unbounded_channel();
+    let connection = Connection::open(socket, sender).await?;
+    let messages = messages.clone();
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if messages.send(Message::Control(event)).is_err() {
+                return;
+            }
+        }
+    });
+    Ok(connection)
+}
+
+/// Attach to a session and report its view. One without windows gets a shell.
+async fn attach(
+    connection: Connection,
+    messages: mpsc::UnboundedSender<Message>,
+    session_id: String,
+    popup: Option<(u16, u16)>,
+) {
+    let session = json!({"session_id": session_id});
+    let attached = async {
+        let mut reply = connection.call("session.attach", session.clone()).await?;
+        let view: SessionView = serde_json::from_value(reply["view"].take())?;
+        if !view.windows.is_empty() {
+            return Ok(view);
+        }
+        let request = json!({"session_id": session_id, "layout": shell_layout(None, None)});
+        connection.call("session.new_window", request).await?;
+        anyhow::Ok(serde_json::from_value(
+            connection.call("session.view", session).await?,
+        )?)
+    };
+    let _ = messages.send(match attached.await {
+        Ok(view) => Message::Attached { view, popup },
+        Err(error) => Message::OpenFailed(error.to_string()),
+    });
+}
+
+pub async fn list_sessions(connection: &Connection) -> Result<Vec<(String, String)>> {
+    let reply = connection.call("session.list", json!({})).await?;
+    let sessions = reply["sessions"].as_array().cloned().unwrap_or_default();
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    Ok(sessions
+        .iter()
+        .map(|s| (text(&s["session_id"]), text(&s["label"])))
+        .collect())
+}
+
+pub fn shell_layout(command: Option<Vec<String>>, directory: Option<String>) -> Value {
+    let mut options = json!({});
+    if let Some(command) = command {
+        options["command"] = command.into();
+    }
+    if let Some(directory) = directory {
+        options["cwd"] = directory.into();
+    }
+    json!({"block": {"flavor": SHELL, "options": options}})
+}
+
+/// The directory of a terminal's foreground program, for `#{pane_current_path}`.
+async fn working_directory(
+    connection: &Connection,
+    session_id: &str,
+    block_id: &str,
+) -> Option<String> {
+    let process = connection
+        .terminal_call(session_id, block_id, "process", json!({}))
+        .await
+        .ok()?;
+    let directory = process["foreground"]["cwd"]
+        .as_str()
+        .or(process["child"]["cwd"].as_str());
+    directory.map(str::to_string)
+}
+
+async fn focused_block(connection: &Connection, session_id: &str) -> Option<String> {
+    let view = connection
+        .call("session.view", json!({"session_id": session_id}))
+        .await
+        .ok()?;
+    let view: SessionView = serde_json::from_value(view).ok()?;
+    view.focused_block().map(str::to_string)
+}
+
+async fn stream_pane(
+    connection: Connection,
+    output: mpsc::Sender<Output>,
+    session_id: String,
+    block_id: String,
+    generation: u64,
+) {
+    // The task is aborted when its pane goes away. Until then a stream that ends
+    // early is opened again; its first size message triggers a new snapshot.
+    for attempt in 0..10u32 {
+        let deliver = |items| {
+            let item = Output {
+                block_id: block_id.clone(),
+                generation,
+                items,
+            };
+            let output = output.clone();
+            async move { output.send(item).await.is_ok() }
+        };
+        let _ = connection
+            .stream_terminal(&session_id, &block_id, deliver)
+            .await;
+        tokio::time::sleep(Duration::from_millis(100) * (attempt + 1)).await;
+    }
+}
+
+// ── Small helpers ───────────────────────────────────────────────────────────
+
+fn base_name(path: &str) -> &str {
+    match path.trim_end_matches('/').rsplit('/').next() {
+        Some("") | None => "/",
+        Some(name) => name,
+    }
+}
+
+/// A mouse position inside a pane, held to its edges.
+fn relative(event: MouseEvent, area: Rect) -> (u16, u16) {
+    let column = event
+        .column
+        .clamp(area.x, area.right().saturating_sub(1).max(area.x))
+        - area.x;
+    let row = event
+        .row
+        .clamp(area.y, area.bottom().saturating_sub(1).max(area.y))
+        - area.y;
+    (column, row)
+}
+
+/// Text from a program, safe to put inside an escape sequence.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_control())
+        .collect()
+}
+
+fn osc52(text: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    format!("\x1b]52;c;{encoded}\x1b\\")
+}
+
+/// Send a sequence to the outer terminal, between frames.
+fn write_terminal(sequence: &str) {
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(sequence.as_bytes());
+    let _ = stdout.flush();
+}

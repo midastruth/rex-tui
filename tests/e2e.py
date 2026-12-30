@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Drive rex-tui in a real terminal (tmux) against a private Rex server.
+
+Usage: cargo build && python3 tests/e2e.py
+Needs `rex` and `tmux`. Your own Rex and tmux servers are not touched.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BINARY = ROOT / "target/debug/rex-tui"
+AGENT = r"""#!/bin/bash
+report() { printf '\e]7501;state=%s:app=pi\e\\' "$1"; }
+report idle; echo ready
+while read -r line; do
+  case "$line" in
+    work) report working; sleep 1; report idle ;;
+    block) report blocked ;;
+  esac
+done
+"""
+
+
+class Harness:
+    def __init__(self, home: Path):
+        self.home = home
+        self.tmux = ["tmux", "-S", str(home / "tmux.sock"), "-f", "/dev/null"]
+        kept = {k: v for k, v in os.environ.items() if not k.startswith(("REX_", "TMUX", "XDG_"))}
+        self.env = {
+            **kept, "HOME": str(home), "USER": "tester", "SHELL": "/bin/bash", "LANG": "C.UTF-8",
+            "TERM": "xterm-256color", "PATH": f"{home}/bin:{kept['PATH']}",
+        }
+
+    def run(self, *command: str) -> str:
+        done = subprocess.run(command, env=self.env, capture_output=True, text=True, timeout=20)
+        if done.returncode:
+            raise RuntimeError(f"{command}: {done.stderr}")
+        return done.stdout
+
+    def start(self, arguments: str) -> None:
+        self.run(*self.tmux, "new-session", "-d", "-x", "120", "-y", "30",
+                 f"env -u TMUX TERM=xterm-256color {BINARY} {arguments}; echo EXIT $?; sleep 99")
+        for option in (["-g", "status", "off"], ["-s", "escape-time", "0"], ["-g", "prefix", "None"]):
+            self.run(*self.tmux, "set-option", *option)
+
+    def keys(self, *keys: str) -> None:
+        self.run(*self.tmux, "send-keys", *keys)
+
+    def prefix(self, *keys: str) -> None:
+        self.keys("C-Space", *keys)
+
+    def mouse(self, *reports: str) -> None:
+        for report in reports:
+            self.run(*self.tmux, "send-keys", "-l", f"\x1b[{report}")
+
+    def screen(self) -> list[str]:
+        return self.run(*self.tmux, "capture-pane", "-p").split("\n")
+
+    def expect(self, what: str, pattern: str, line: int | None = None) -> None:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            lines = self.screen()
+            text = "\n".join(lines) if line is None else lines[line]
+            if re.search(pattern, text, re.MULTILINE):
+                print(f"ok    {what}")
+                return
+            time.sleep(0.03)
+        print(f"FAIL  {what}: no match for {pattern!r}\n" + "\n".join(self.screen()))
+        sys.exit(1)
+
+    def status(self, what: str, pattern: str) -> None:
+        self.expect(what, pattern, line=29)
+
+
+def scenario(t: Harness) -> None:
+    project = t.home / "project"
+    project.mkdir()
+    t.run("rex", "server", "start")
+
+    t.start("new work")
+    t.status("status line shows session, window, pane and user", r"^ work:0\.1 .* tester ")
+    t.keys("cd ~/project", "Enter")
+    t.status("tab follows the shell's directory", r" 0 . project ")
+
+    t.prefix("|")
+    t.status("prefix | splits", r"^ work:0\.2 ")
+    t.keys("pwd", "Enter")
+    t.expect("a split starts in the same directory", r"│/.*/project$")
+    t.prefix("-")
+    t.expect("borders join", r"├─+$")
+    # No wait: keys typed right after a split must reach the new pane.
+    t.keys("C-M-Left", "echo left-$((40+2))", "Enter")
+    t.expect("C-M-Left focuses left, and typing follows", r"^left-42 +│")
+
+    t.prefix("H")
+    t.expect("prefix H moves the border by five", r"^.{54,55}│", line=0)
+    t.mouse("<0;56;5M", "<32;41;5M", "<0;41;5m")
+    t.expect("dragging moves the border", r"^.{40}│", line=0)
+    t.prefix("z")
+    t.expect("prefix z zooms", r"^[^│]*$", line=0)
+    t.prefix("z")
+
+    t.keys("clear; seq 1 100", "Enter")
+    t.expect("output scrolls", r"^100 ")
+    t.prefix("[")
+    t.keys("/", "15", "Enter", "?", "42", "Enter")
+    t.expect("copy mode searches", r"^42 ")
+    t.keys("v", "l", "y")
+    t.prefix("]")
+    t.expect("v, y and prefix ] copy and paste", r"\$ 42 +│")
+    t.keys("C-c")
+
+    t.prefix("c")
+    t.status("prefix c opens a window", r"^ work:1\.1 ")
+    t.prefix("r")
+    t.keys("C-u", "logs", "Enter")
+    t.status("prefix r renames it", r" 1 . logs ")
+    t.keys("M-S-Left")
+    t.status("M-S-Left moves it", r" 0 . logs .* 1 . project ")
+    t.keys("M-1")
+    t.status("M-1 selects a window", r"^ work:1\.")
+    t.prefix("e")
+    t.status("prefix e asks first", r"^kill all other panes\? \(y/n\)")
+    t.keys("y")
+    t.expect("y kills the other panes", r"^[^│]*$", line=3)
+
+    t.prefix("y")
+    t.expect("prefix y shows the launch menu", r"┌ Launch agent ┐")
+    t.keys("1")
+    t.expect("the agent opens in a popup", r"│ready ")
+    t.expect("the popup has its own status line", r"agent-pi-1:0\.1", line=26)
+    t.keys("work", "Enter")
+    t.keys("C-M-d")
+    t.status("a working agent shows in the status line", r"agents 1[🌑-🌘]")
+    t.status("finished work shows as done until seen", r"agents 1✓")
+    t.keys("C-M-u")
+    t.expect("the picker lists and previews it", r"🔵 done +pi-1 .*│")
+    t.keys("Enter")
+    t.expect("opening it", r"agent-pi-1:0\.1")
+    t.keys("block", "Enter")
+    t.expect("a blocked agent shows in the status line", r"agents 1●")
+    t.prefix("u")
+    t.keys("C-r")
+    t.status("bulk kill spares a blocked agent", r"No idle or finished agent")
+    t.keys("C-x")
+    t.expect("ctrl-x kills it", r"0/0")
+    t.keys("Escape")
+
+    t.prefix("C")
+    t.status("prefix C creates a session", r"^ (?!work)\S+:0\.1 ")
+    t.keys("exit", "Enter")
+    t.status("a session ends with its last pane", r"^ work:1\.1 ")
+
+    t.run("rex", "server", "stop")
+    t.status("a lost server is reported", r"connection lost")
+    t.run("rex", "server", "start")
+    t.status("and the session comes back", r"^ work:1\.1 ")
+    t.keys("echo again-$((1+1))", "Enter")
+    t.expect("and takes input", r"^again-2")
+
+    t.keys("C-M-d")
+    t.expect("C-M-d detaches", r"detached \(from session work\)")
+    sessions = json.loads(t.run("rex", "ls", "--json"))["sessions"]
+    assert [session["label"] for session in sessions] == ["work"], sessions
+
+
+def main() -> None:
+    for program in ("rex", "tmux"):
+        if not shutil.which(program):
+            sys.exit(f"{program} is required")
+    with tempfile.TemporaryDirectory(prefix="rex-tui-") as directory:
+        home = Path(directory)
+        (home / "bin").mkdir()
+        (home / "bin/pi").write_text(AGENT)
+        (home / "bin/pi").chmod(0o755)
+        # A login shell's startup files can reset PATH.
+        (home / ".bash_profile").write_text(f"PATH={home}/bin:$PATH\nPS1='$ '\n")
+        t = Harness(home)
+        try:
+            scenario(t)
+        finally:
+            subprocess.run([*t.tmux, "kill-server"], env=t.env, capture_output=True)
+            subprocess.run(["rex", "server", "stop"], env=t.env, capture_output=True)
+    print("all passed")
+
+
+if __name__ == "__main__":
+    main()
