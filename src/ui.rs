@@ -857,7 +857,9 @@ fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Dra
         buffer[(x, content.y + 1)].set_symbol("─").set_style(muted);
     }
 
+    let new_session = picker.new_session();
     let keys: &[(&str, &str)] = match picker.kind {
+        PickerKind::Sessions if new_session.is_some() => &[("enter", "create")],
         PickerKind::Agents => &[("enter", "open"), ("^x", "kill"), ("^r", "kill all idle")],
         PickerKind::Servers => &[("enter", "connect"), ("ssh://…", "add")],
         _ => &[("enter", "switch"), ("^x", "kill")],
@@ -869,7 +871,16 @@ fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Dra
         column = put(buffer, footer, column + 1, what, muted) + 2;
     }
 
-    if matches.is_empty() {
+    // Not the accent colour, which would hide the colours of the states.
+    let selected_style = style(FOREGROUND, MUTED).add_modifier(Modifier::BOLD);
+    if let Some(name) = new_session {
+        let line = row(2);
+        fill(buffer, line, selected_style);
+        put(buffer, line, 0, "▌", selected_style.fg(ACCENT));
+        let text = format!("New session \"{name}\"");
+        put_cut(buffer, line, 2, &text, selected_style);
+        drawn.hits.push((line, Hit::Row(0)));
+    } else if matches.is_empty() {
         let text = match picker.kind {
             _ if !picker.rows.is_empty() => "No matches",
             PickerKind::Agents => "No agents running. M-i launches one.",
@@ -886,9 +897,8 @@ fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Dra
     for (index, entry) in matches.iter().enumerate().skip(first).take(visible) {
         let line = row(2 + (index - first) as u16);
         let selected = index == picker.selected;
-        // Not the accent colour, which would hide the colours of the states.
         let row_style = if selected {
-            style(FOREGROUND, MUTED).add_modifier(Modifier::BOLD)
+            selected_style
         } else {
             popup_style()
         };
