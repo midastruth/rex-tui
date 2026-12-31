@@ -124,9 +124,12 @@ pub enum ConfirmAction {
         session_id: String,
         window_id: String,
     },
-    Sessions {
-        session_ids: Vec<String>,
-        from_picker: bool,
+    Session {
+        session_id: String,
+    },
+    /// Agents that were not busy, as sessions and blocks.
+    Agents {
+        targets: Vec<(String, String)>,
     },
 }
 

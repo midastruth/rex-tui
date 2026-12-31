@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
-use crate::agents::{self, Agents, LAUNCHABLE, SESSION_PREFIX, State};
+use crate::agents::{self, AGENT_SESSION, Agents, LAUNCHABLE, SESSION_PREFIX, State};
 use crate::keys::{self, Action, Direction};
 use crate::layout::{Border, PlacedLayer, SessionView, Window, centered, inner};
 use crate::overlay::{
@@ -290,6 +290,21 @@ impl App {
             .map(|(session_id, _)| session_id.clone())
             .filter(|id| !self.views.iter().any(|view| &view.session.session_id == id))
             .collect();
+        self.refresh_views_of(sessions);
+    }
+
+    /// The agents' names are the labels of their windows, so keep that view.
+    fn refresh_agent_session(&self) {
+        let session = self
+            .sessions
+            .iter()
+            .find(|(_, label)| label == AGENT_SESSION);
+        if let Some((session_id, _)) = session {
+            self.refresh_views_of(vec![session_id.clone()]);
+        }
+    }
+
+    fn refresh_views_of(&self, sessions: Vec<String>) {
         self.background(|connection| async move {
             // Ask for all of them before waiting for the first answer.
             let calls: Vec<_> = sessions
@@ -671,14 +686,14 @@ impl App {
                     }
                 }
                 self.sessions = sessions;
+                self.refresh_agent_session();
                 self.refresh_picker();
                 self.dirty = true;
             }
             Message::SessionViews(views) => {
-                self.session_views = views
-                    .into_iter()
-                    .map(|view| (view.session_id.clone(), view))
-                    .collect();
+                for view in views {
+                    self.session_views.insert(view.session_id.clone(), view);
+                }
                 self.refresh_picker();
                 let waiting = matches!(&self.overlay, Some(Overlay::Picker(picker)) if picker.preview.is_none());
                 if waiting {
@@ -762,6 +777,8 @@ impl App {
                     .is_some_and(|view| revision > view.session.revision);
                 if stale {
                     self.refresh_view(session_id);
+                } else if self.label_of(session_id) == AGENT_SESSION {
+                    self.refresh_agent_session();
                 }
             }
             Some("session_label_changed") => {
@@ -772,8 +789,17 @@ impl App {
             }
             Some("block_created") => self.inspect(session_id, block_id),
             Some("block_closed") => {
-                self.agents.by_block.remove(block_id);
-                self.directories.remove(block_id);
+                // A block that moved to another session closes in the old one.
+                let agent = self.agents.by_block.get(block_id);
+                if agent.is_none_or(|agent| agent.session_id == session_id) {
+                    self.agents.by_block.remove(block_id);
+                    self.directories.remove(block_id);
+                }
+                if agents::is_managed(self.label_of(session_id))
+                    && self.view_mut(session_id).is_none()
+                {
+                    self.end_if_empty(session_id);
+                }
                 self.refresh_picker();
                 self.dirty = true;
             }
@@ -863,6 +889,23 @@ impl App {
         self.arrange();
     }
 
+    /// Rex keeps a session whose last program ended. Without agents, a session
+    /// for them would only be in the way.
+    fn end_if_empty(&self, session_id: &str) {
+        let request = json!({"session_id": session_id});
+        self.background(|connection| async move {
+            if let Ok(view) = connection.call("session.view", request.clone()).await
+                && serde_json::from_value::<SessionView>(view)?
+                    .windows
+                    .is_empty()
+            {
+                // Another client may have been faster.
+                drop(connection.call("session.destroy", request).await);
+            }
+            Ok(None)
+        });
+    }
+
     /// Drop views and detach from their sessions, which gives up their blocks so
     /// that another client's size applies again.
     fn close_views_from(&mut self, index: usize) {
@@ -871,6 +914,8 @@ impl App {
                 "session.detach",
                 json!({"session_id": view.session.session_id}),
             ));
+            let session_id = view.session.session_id.clone();
+            self.session_views.insert(session_id, view.session);
         }
     }
 
@@ -899,6 +944,17 @@ impl App {
             }
             return;
         }
+        let shown = &view.session.active_window_id;
+        let shown_is_open = |window: &Window| Some(&window.window_id) == shown.as_ref();
+        if view.popup.is_some()
+            && session.label == AGENT_SESSION
+            && !session.windows.iter().any(shown_is_open)
+        {
+            // The popup was for this agent, not for the ones beside it.
+            view.session = session;
+            self.close_popup();
+            return;
+        }
         if session.active_window_id != view.session.active_window_id {
             view.last_window = view.session.active_window_id.clone();
             view.claim = true;
@@ -921,6 +977,7 @@ impl App {
 
     fn session_gone(&mut self, session_id: &str) {
         self.sessions.retain(|(id, _)| id != session_id);
+        self.session_views.remove(session_id);
         self.agents
             .by_block
             .retain(|_, agent| agent.session_id != session_id);
@@ -942,7 +999,7 @@ impl App {
         let next = self
             .sessions
             .iter()
-            .find(|(_, label)| !label.starts_with(SESSION_PREFIX));
+            .find(|(_, label)| !agents::is_managed(label));
         match next {
             Some((next, _)) if ended.popup.is_none() => {
                 self.open(next.clone(), None);
@@ -1784,6 +1841,13 @@ impl App {
         let focused = view.session.focused_block().map(str::to_string);
         let window = view.session.active_window().cloned();
         let index = view.session.active_index();
+        // In the agents' session these would affect every agent, and other
+        // clients find it by its name.
+        let action = match action {
+            Action::KillSession if label == AGENT_SESSION => Action::KillWindow,
+            Action::RenameSession if label == AGENT_SESSION => Action::RenameWindow,
+            action => action,
+        };
         match action {
             Action::SendPrefix => {
                 self.send_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
@@ -1953,14 +2017,7 @@ impl App {
             Action::NewSession => self.create_session(None, None, None, None),
             Action::KillSession => {
                 let question = format!("kill-session {label}? (y/n) ");
-                let session_ids = vec![session_id];
-                self.ask(
-                    &question,
-                    ConfirmAction::Sessions {
-                        session_ids,
-                        from_picker: false,
-                    },
-                );
+                self.ask(&question, ConfirmAction::Session { session_id });
             }
             Action::StepSession(step) => {
                 let count = self.sessions.len() as i32;
@@ -2183,14 +2240,12 @@ impl App {
                     }),
                 );
             }
-            ConfirmAction::Sessions {
-                session_ids,
-                from_picker,
-            } => {
-                for session_id in session_ids {
+            ConfirmAction::Session { session_id } => self.destroy_session(&session_id),
+            ConfirmAction::Agents { targets } => {
+                for (session_id, block_id) in targets {
                     // An agent may have started working since the question.
-                    if !from_picker || !self.session_is_protected(&session_id) {
-                        self.destroy_session(&session_id);
+                    if !self.agent_is_busy(&session_id, &block_id) {
+                        self.kill_agent(&session_id, &block_id);
                     }
                 }
             }
@@ -2205,9 +2260,31 @@ impl App {
     }
 
     fn session_is_protected(&self, session_id: &str) -> bool {
-        self.agents.by_block.values().any(|agent| {
-            agent.session_id == session_id && matches!(agent.state, State::Working | State::Blocked)
-        })
+        let mut agents = self.agents.by_block.values();
+        agents.any(|agent| agent.session_id == session_id && is_busy(agent.state))
+    }
+
+    /// Whether killing this agent would stop one that works or waits.
+    fn agent_is_busy(&self, session_id: &str, block_id: &str) -> bool {
+        if self.label_of(session_id) != AGENT_SESSION {
+            return self.session_is_protected(session_id);
+        }
+        let agent = self.agents.by_block.get(block_id);
+        agent.is_some_and(|agent| is_busy(agent.state))
+    }
+
+    /// Kill an agent that was started here, and leave the others alone.
+    fn kill_agent(&self, session_id: &str, block_id: &str) {
+        if self.label_of(session_id) == AGENT_SESSION {
+            self.close_block(session_id, block_id);
+        } else {
+            self.destroy_session(session_id);
+        }
+    }
+
+    fn label_of(&self, session_id: &str) -> &str {
+        let session = self.sessions.iter().find(|(id, _)| id == session_id);
+        session.map_or("", |(_, label)| label)
     }
 
     // ── Agents and pickers ──────────────────────────────────────────────────
@@ -2225,13 +2302,50 @@ impl App {
             return;
         };
         self.overlay = None;
-        let label = agents::next_label(tool, self.sessions.iter().map(|(_, label)| label.as_str()));
-        self.create_session(
-            Some(label),
-            Some(vec![tool.to_string()]),
-            None,
-            Some(AGENT_POPUP),
-        );
+        let from = self.focused();
+        let shown: Vec<String> = self
+            .views
+            .iter()
+            .map(|view| view.session.session_id.clone())
+            .collect();
+        let messages = self.messages.clone();
+        self.background(|connection| async move {
+            let directory = match from {
+                Some((session, block)) => working_directory(&connection, &session, &block).await,
+                None => None,
+            };
+            let session_id = start_agent(&connection, tool, directory).await?;
+            attach(
+                connection.clone(),
+                messages,
+                session_id.clone(),
+                Some(AGENT_POPUP),
+            )
+            .await;
+            let moved = gather_agents(&connection, &session_id, &shown).await?;
+            Ok((moved > 0).then(|| {
+                let agents = count(moved, "agent");
+                Message::Notice(format!("Moved {agents} into the {AGENT_SESSION} session"))
+            }))
+        });
+    }
+
+    /// Show an agent in the popup.
+    fn open_agent(&self, session_id: String, block_id: String) {
+        let request = json!({"session_id": session_id, "block_id": block_id});
+        let is_open = self
+            .top()
+            .is_some_and(|view| view.session.session_id == session_id);
+        if is_open {
+            self.fire("session.focus_block", request);
+            return;
+        }
+        let messages = self.messages.clone();
+        self.background(|connection| async move {
+            connection.call("session.focus_block", request).await?;
+            attach(connection, messages, session_id, Some(AGENT_POPUP)).await;
+            Ok(None)
+        });
     }
 
     fn open_picker(&mut self, kind: PickerKind) {
@@ -2273,17 +2387,18 @@ impl App {
     }
 
     fn agent_rows(&self) -> Vec<PickerRow> {
-        let label_of = |session_id: &str| {
-            let session = self.sessions.iter().find(|(id, _)| id == session_id);
-            session.map_or("", |(_, label)| label.as_str())
-        };
         let mut agents: Vec<_> = self.agents.by_block.iter().collect();
         agents.sort_by_key(|(block, agent)| (agent.state.rank(), agent.changed.elapsed(), *block));
         let agents: Vec<_> = agents
             .into_iter()
             .map(|(block_id, agent)| {
-                let managed = label_of(&agent.session_id).strip_prefix(SESSION_PREFIX);
-                (block_id, agent, managed, managed.unwrap_or(&agent.tool))
+                let label = self.label_of(&agent.session_id);
+                let name = match label.strip_prefix(SESSION_PREFIX) {
+                    Some(name) => name.to_string(),
+                    None if label == AGENT_SESSION => self.agent_name(agent, block_id),
+                    None => agent.tool.clone(),
+                };
+                (block_id, agent, agents::is_managed(label), name)
             })
             .collect();
         let longest = agents.iter().map(|agent| agent.3.width()).max();
@@ -2300,12 +2415,22 @@ impl App {
                     session_id: agent.session_id.clone(),
                     window_id: None,
                     block_id: Some(block_id.clone()),
-                    killable: managed.is_some(),
-                    protected: self.session_is_protected(&agent.session_id),
+                    killable: managed,
+                    protected: self.agent_is_busy(&agent.session_id, block_id),
                     server: None,
                 }
             })
             .collect()
+    }
+
+    /// The label of the window that an agent in the agents' session has.
+    fn agent_name(&self, agent: &agents::Agent, block_id: &str) -> String {
+        let view = self.session_view(&agent.session_id);
+        let window = view.and_then(|view| {
+            let mut windows = view.windows.iter();
+            windows.find(|window| window.blocks().any(|block| block.block_id == block_id))
+        });
+        window.map_or(agent.tool.clone(), |window| self.window_name(window))
     }
 
     fn short_path(&self, path: &str) -> String {
@@ -2555,8 +2680,11 @@ impl App {
             if let Some(block_id) = &row.block_id {
                 self.agents.mark_seen(block_id);
             }
-            if row.killable && main.as_ref() != Some(&row.session_id) {
-                self.open(row.session_id, Some(AGENT_POPUP));
+            if row.killable
+                && main.as_ref() != Some(&row.session_id)
+                && let Some(block_id) = row.block_id
+            {
+                self.open_agent(row.session_id, block_id);
                 return;
             }
             // An agent started by hand lives in an ordinary pane: go there.
@@ -2589,8 +2717,18 @@ impl App {
                     "session_id": row.session_id, "window_id": window_id, "undoable": true,
                 }),
             );
+        } else if picker.kind == PickerKind::Sessions
+            && self.label_of(&row.session_id) == AGENT_SESSION
+        {
+            // One key would end them all.
+            let question = format!("kill-session {AGENT_SESSION} ({})? (y/n) ", row.detail);
+            let session_id = row.session_id;
+            self.ask(&question, ConfirmAction::Session { session_id });
         } else if row.killable {
-            self.destroy_session(&row.session_id);
+            match &row.block_id {
+                Some(block_id) => self.kill_agent(&row.session_id, block_id),
+                None => self.destroy_session(&row.session_id),
+            }
         } else if let Some(block_id) = &row.block_id {
             // An agent in an ordinary pane gets Ctrl-C, not a closed pane.
             self.write(&row.session_id, block_id, "\x03");
@@ -2604,25 +2742,18 @@ impl App {
         if picker.kind != PickerKind::Agents {
             return;
         }
-        let matched: HashSet<String> = picker
+        let targets: Vec<(String, String)> = picker
             .matches()
             .into_iter()
             .filter(|row| row.killable && !row.protected)
-            .map(|row| row.session_id.clone())
+            .filter_map(|row| Some((row.session_id.clone(), row.block_id.clone()?)))
             .collect();
-        if matched.is_empty() {
-            self.notice("No idle or finished agent sessions match");
+        if targets.is_empty() {
+            self.notice("No idle or finished agents match");
             return;
         }
-        let question = format!("kill {} matched agent sessions? (y/n) ", matched.len());
-        let session_ids = matched.into_iter().collect();
-        self.ask(
-            &question,
-            ConfirmAction::Sessions {
-                session_ids,
-                from_picker: true,
-            },
-        );
+        let question = format!("kill {}? (y/n) ", count(targets.len(), "matched agent"));
+        self.ask(&question, ConfirmAction::Agents { targets });
     }
 }
 
@@ -2665,12 +2796,93 @@ async fn choose_session(
     let kept = sessions.iter().find(|(id, _)| Some(id.as_str()) == before);
     let ordinary = || {
         let mut sessions = sessions.iter();
-        sessions.find(|(_, label)| !label.starts_with(SESSION_PREFIX))
+        sessions.find(|(_, label)| !agents::is_managed(label))
     };
     match kept.or_else(ordinary).or(sessions.first()) {
         Some((session_id, _)) => Ok(session_id.clone()),
         None => new_session(connection, None, is_remote).await,
     }
+}
+
+/// Start an agent in a window of the agents' session. Returns that session.
+async fn start_agent(
+    connection: &Connection,
+    tool: &str,
+    directory: Option<String>,
+) -> Result<String> {
+    let sessions = list_sessions(connection).await?;
+    let mut names: Vec<String> = sessions
+        .iter()
+        .filter_map(|(_, label)| agents::numbered_name(label).map(String::from))
+        .collect();
+    let shared = sessions.iter().find(|(_, label)| label == AGENT_SESSION);
+    let layout = shell_layout(Some(vec![tool.to_string()]), directory);
+    let Some((session_id, _)) = shared else {
+        let window = json!({"window_label": agents::next_name(tool, &names), "layout": layout});
+        let request = json!({"label": AGENT_SESSION, "initial_windows": [window]});
+        let reply = connection.call("session.create", request).await?;
+        return Ok(reply["session_id"].as_str().unwrap_or_default().to_string());
+    };
+    names.extend(window_labels(connection, session_id).await?);
+    let request = json!({
+        "session_id": session_id, "window_label": agents::next_name(tool, &names),
+        "layout": layout,
+    });
+    connection.call("session.new_window", request).await?;
+    Ok(session_id.clone())
+}
+
+async fn window_labels(connection: &Connection, session_id: &str) -> Result<Vec<String>> {
+    let view = connection.call("session.view", json!({"session_id": session_id}));
+    let view: SessionView = serde_json::from_value(view.await?)?;
+    Ok(view
+        .windows
+        .into_iter()
+        .map(|window| window.label)
+        .collect())
+}
+
+/// Earlier versions gave every agent a session. Move those that are not on
+/// screen, still running, into the agents' session. Returns how many moved.
+async fn gather_agents(connection: &Connection, into: &str, shown: &[String]) -> Result<usize> {
+    let mut moved = 0;
+    for (session_id, label) in list_sessions(connection).await? {
+        let Some(name) = agents::numbered_name(&label) else {
+            continue;
+        };
+        if shown.contains(&session_id) {
+            continue;
+        }
+        let session = json!({"session_id": session_id});
+        // A session can end meanwhile, and one that can't move stays as it is.
+        let Ok(view) = connection.call("session.view", session.clone()).await else {
+            continue;
+        };
+        let view: SessionView = serde_json::from_value(view)?;
+        match view.windows.as_slice() {
+            [] => {}
+            [window] => {
+                let window_id = &window.window_id;
+                let request = json!({
+                    "session_id": session_id, "window_id": window_id, "to_session_id": into,
+                });
+                if connection
+                    .call("session.transfer_window", request)
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                moved += 1;
+                let request = json!({"session_id": into, "window_id": window_id, "label": name});
+                drop(connection.call("session.set_window_label", request).await);
+            }
+            // Someone made more of it than an agent's session.
+            _ => continue,
+        }
+        drop(connection.call("session.destroy", session).await);
+    }
+    Ok(moved)
 }
 
 async fn new_session(
@@ -2829,6 +3041,10 @@ async fn stream_pane(
 }
 
 // ── Small helpers ───────────────────────────────────────────────────────────
+
+fn is_busy(state: State) -> bool {
+    matches!(state, State::Working | State::Blocked)
+}
 
 fn count(number: usize, what: &str) -> String {
     let plural = if number == 1 { "" } else { "s" };

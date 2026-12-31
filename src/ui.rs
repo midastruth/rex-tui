@@ -16,7 +16,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
-use crate::agents::{LAUNCHABLE, SESSION_PREFIX, State};
+use crate::agents::{self, LAUNCHABLE, State};
 use crate::app::{App, Hit, ViewState};
 use crate::graphics::{Graphics, PLACEHOLDER, Part, PlaceholderReader};
 use crate::keys::{Action, BINDINGS, COPY_MODE_HELP, PREFIX};
@@ -573,7 +573,7 @@ fn status_right(app: &App, view: &ViewState) -> Vec<Segment> {
         segment(ARROW_LEFT, style(FOREGROUND, MUTED)),
         segment(ARROW_LEFT, style(BRIGHT, FOREGROUND)),
     ];
-    let managed = view.session.label.starts_with(SESSION_PREFIX);
+    let managed = agents::is_managed(&view.session.label);
     if !managed {
         segments.push(Segment {
             hit: Some(Hit::AgentLauncher),

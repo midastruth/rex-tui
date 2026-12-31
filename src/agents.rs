@@ -7,7 +7,11 @@ use std::time::Instant;
 use serde_json::Value;
 
 pub const LAUNCHABLE: &[&str] = &["pi", "codex", "claude"];
-/// Sessions with this prefix are managed: they open in a popup.
+/// The session that holds every agent started here, one window for each, so that
+/// they take a single place in the session lists of all Rex clients.
+pub const AGENT_SESSION: &str = "agents";
+/// The prefix of sessions with a single agent: Pi's own, and those that earlier
+/// versions started.
 pub const SESSION_PREFIX: &str = "agent-";
 const WORKING_FRAMES: &[&str] = &["🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"];
 
@@ -169,11 +173,24 @@ fn known_tool(name: Option<&str>) -> Option<&'static str> {
     LAUNCHABLE.iter().copied().find(|tool| *tool == name)
 }
 
-/// The label for a new managed session: the lowest number no session uses.
-pub fn next_label<'a>(tool: &str, labels: impl Iterator<Item = &'a str> + Clone) -> String {
+/// Whether a session with this label is for agents, which open in a popup.
+pub fn is_managed(label: &str) -> bool {
+    label == AGENT_SESSION || label.starts_with(SESSION_PREFIX)
+}
+
+/// The agent's name, such as `pi-1`, if an earlier version gave it a session.
+pub fn numbered_name(label: &str) -> Option<&str> {
+    let name = label.strip_prefix(SESSION_PREFIX)?;
+    let (tool, number) = name.split_once('-')?;
+    let is_number = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+    (LAUNCHABLE.contains(&tool) && is_number).then_some(name)
+}
+
+/// The name for a new agent: the lowest number no other has.
+pub fn next_name(tool: &str, names: &[String]) -> String {
     (1..)
-        .map(|number| format!("{SESSION_PREFIX}{tool}-{number}"))
-        .find(|candidate| !labels.clone().any(|label| label == candidate))
+        .map(|number| format!("{tool}-{number}"))
+        .find(|candidate| !names.contains(candidate))
         .unwrap_or_default()
 }
 
@@ -232,8 +249,22 @@ mod tests {
     }
 
     #[test]
-    fn labels_reuse_the_lowest_free_number() {
-        let labels = ["agent-pi-1", "agent-pi-3", "agent-codex-2"];
-        assert_eq!(next_label("pi", labels.iter().copied()), "agent-pi-2");
+    fn names_reuse_the_lowest_free_number() {
+        let names = ["pi-1", "pi-3", "codex-2"].map(String::from);
+        assert_eq!(next_name("pi", &names), "pi-2");
+    }
+
+    #[test]
+    fn only_numbered_agent_sessions_are_moved() {
+        assert_eq!(numbered_name("agent-pi-12"), Some("pi-12"));
+        for label in [
+            "agent-pi-alyn",
+            "agent-pi-",
+            "agent-vim-1",
+            "agents",
+            "pi-1",
+        ] {
+            assert_eq!(numbered_name(label), None, "{label}");
+        }
     }
 }
