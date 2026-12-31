@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::vte::ansi::CursorShape;
 use anyhow::{Context, Result, bail};
-use crossterm::cursor::SetCursorStyle;
+use crossterm::cursor::{MoveTo, SetCursorStyle};
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableFocusChange, EnableMouseCapture, EventStream, KeyboardEnhancementFlags,
@@ -264,7 +264,9 @@ fn draw(
     execute!(stdout(), terminal::BeginSynchronizedUpdate)?;
     terminal.draw(|frame| {
         let result = ui::draw(app, frame.buffer_mut());
-        if let Some((position, _)) = result.cursor {
+        if let Some((position, shape)) = result.cursor
+            && shape != CursorShape::Hidden
+        {
             frame.set_cursor_position(position);
         }
         drawn = Some(result);
@@ -272,7 +274,11 @@ fn draw(
     if let Some(drawn) = drawn {
         show_images(app, uploads, &drawn.images)?;
         app.hits = drawn.hits;
-        if let Some((_, shape)) = drawn.cursor
+        if let Some((position, CursorShape::Hidden)) = drawn.cursor {
+            // Input methods open their window at the cursor, also when a program
+            // hides it and draws its own.
+            execute!(stdout(), MoveTo(position.x, position.y))?;
+        } else if let Some((_, shape)) = drawn.cursor
             && shape != *cursor_shape
         {
             *cursor_shape = shape;

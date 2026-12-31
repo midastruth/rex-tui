@@ -141,9 +141,11 @@ impl<W: Write> Backend for Outer<W> {
                 queue!(writer, Print("  "), MoveTo(x, y))?;
             }
             queue!(writer, Print(symbol))?;
-            // Terminals disagree on how far a cluster moves the cursor.
-            let certain = !is_cluster && cell.diff_option == CellDiffOption::None;
-            next = certain.then_some((x + 1, y));
+            // Terminals disagree on how far a cluster moves the cursor, and on
+            // the width of new emoji, but not on Chinese, Japanese or Korean.
+            let is_text = covered.is_none() || symbol.chars().all(char::is_alphabetic);
+            let certain = !is_cluster && is_text && cell.diff_option == CellDiffOption::None;
+            next = certain.then_some((x + cell.cell_width(), y));
         }
         queue!(writer, Print("\x1b[0m"))
     }
@@ -237,6 +239,13 @@ mod tests {
                 format!("\x1b[1;1H\x1b[0m  \x1b[1;1H{emoji}\x1b[1;3H|\x1b[0m")
             );
         }
+    }
+
+    #[test]
+    fn the_cursor_is_known_after_wide_text() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 8, 1));
+        buffer.set_string(0, 0, "中文a🚀b", Style::new());
+        assert_eq!(written(&buffer), "\x1b[1;1H\x1b[0m中文a🚀\x1b[1;8Hb\x1b[0m");
     }
 
     #[test]

@@ -155,6 +155,20 @@ def scenario(t: Harness) -> None:
     # Newer versions of tmux, like Kitty, erase an emoji when half of it is.
     t.keys("clear; echo hello; sleep 0.3; printf '\\033[1;1H⚠️|\\n'", "Enter")
     t.expect("an emoji can replace other text", r"^⚠\ufe0f? ?\|lo ")
+    # A program that draws its own cursor hides the real one, but input methods need its place.
+    t.keys("clear; printf '\\033[?25l\\033[15;1Hbottom\\033[5;10H'; sleep 1; printf '\\033[?25h\\033[16;1H'", "Enter")
+    t.expect("a program hides the cursor", r"^bottom ")
+    position = t.run(*t.tmux, "display-message", "-p", "#{cursor_x},#{cursor_y} #{cursor_flag}")
+    assert position.strip() == "9,4 0", position
+    print("ok    and the outer cursor follows it")
+    # The list's left border is in column 6, the second half of a character.
+    t.keys("clear; printf 'x中文字体边界\\n%.0s' 1 2 3 4 5 6; echo", "Enter")
+    t.expect("wide text shows", r"^x中文字体边界 ")
+    t.prefix("s")
+    t.expect("a list's border replaces half a character", r"^x中文 │")
+    t.keys("新建测试会话一二三四五六七八九十甲乙丙丁")
+    t.expect("wide text that is cut ends with an ellipsis", r"New session \"新建\S*… ?│")
+    t.close("escape closes the list")
     # tmux does not show images, but the text around one must be in place.
     t.keys("clear; printf 'a\\033_Ga=T,f=24,s=1,v=1,c=3,r=2,q=2;AAAA\\033\\\\b\\n'", "Enter")
     t.expect("an image moves the text after it", r"^a +│.*\n    b +│")
