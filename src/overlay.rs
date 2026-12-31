@@ -4,7 +4,7 @@ use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::term::Term;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::keys;
+use crate::keys::{self, Action};
 use crate::server::Server;
 
 pub struct Prompt {
@@ -109,6 +109,20 @@ pub enum ConfirmAction {
     },
 }
 
+/// What a right click on the session name offers. The letters are the ones the
+/// same actions have after the prefix.
+pub const SESSION_MENU: [(&str, char, Action); 3] = [
+    ("New session", 'C', Action::NewSession),
+    ("Rename session", 'R', Action::RenameSession),
+    ("Kill session", 'X', Action::KillSession),
+];
+
+pub struct SessionMenu {
+    pub selected: usize,
+    /// The column that was clicked.
+    pub column: u16,
+}
+
 pub struct LaunchMenu {
     pub selected: usize,
 }
@@ -207,6 +221,7 @@ impl Picker {
 
 pub enum Overlay {
     LaunchMenu(LaunchMenu),
+    SessionMenu(SessionMenu),
     Picker(Box<Picker>),
     Help { scroll: usize },
 }

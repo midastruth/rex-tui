@@ -21,7 +21,7 @@ use crate::keys::{self, Action, Direction};
 use crate::layout::{Border, PlacedLayer, SessionView, Window, centered, inner};
 use crate::overlay::{
     Confirm, ConfirmAction, LaunchMenu, Overlay, Picker, PickerKind, PickerRow, Prompt,
-    PromptOutcome, PromptPurpose, ServerRow,
+    PromptOutcome, PromptPurpose, SESSION_MENU, ServerRow, SessionMenu,
 };
 use crate::pane::{CopyOutcome, Pane, preview_term};
 use crate::proto::{Connection, ControlMessage, StreamItem};
@@ -1313,6 +1313,31 @@ impl App {
                 }
                 .min(last);
             }
+            Overlay::SessionMenu(menu) => {
+                let count = SESSION_MENU.len();
+                match code {
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        menu.selected = (menu.selected + 1) % count;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        menu.selected = (menu.selected + count - 1) % count;
+                    }
+                    KeyCode::Enter => {
+                        let selected = menu.selected;
+                        self.choose_session_action(selected);
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
+                    KeyCode::Char('c') if control => self.overlay = None,
+                    KeyCode::Char(letter) => {
+                        let letter = letter.to_ascii_uppercase();
+                        if let Some(index) = SESSION_MENU.iter().position(|row| row.1 == letter) {
+                            self.choose_session_action(index);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
             Overlay::LaunchMenu(menu) => match code {
                 KeyCode::Down | KeyCode::Char('j') => menu.selected += 1,
                 KeyCode::Char('n') if control => menu.selected += 1,
@@ -1433,10 +1458,11 @@ impl App {
     }
 
     fn overlay_mouse(&mut self, event: MouseEvent, position: Position) {
-        let row = match (event.kind, self.hit_at(position)) {
-            (MouseEventKind::Down(MouseButton::Left), Some(Hit::Row(row))) => Some(row),
+        let hovered = match self.hit_at(position) {
+            Some(Hit::Row(row)) => Some(row),
             _ => None,
         };
+        let row = hovered.filter(|_| event.kind == MouseEventKind::Down(MouseButton::Left));
         let step = match event.kind {
             MouseEventKind::ScrollDown => 1,
             MouseEventKind::ScrollUp => -1,
@@ -1446,7 +1472,7 @@ impl App {
         if row.is_none() && event.kind == MouseEventKind::Down(MouseButton::Left) {
             // A click beside a list closes it.
             let outside = match &self.overlay {
-                Some(Overlay::LaunchMenu(_)) => true,
+                Some(Overlay::LaunchMenu(_) | Overlay::SessionMenu(_)) => true,
                 Some(Overlay::Picker(_)) => !ui::picker_areas(self.area).0.contains(position),
                 _ => false,
             };
@@ -1456,6 +1482,13 @@ impl App {
             }
         }
         match &mut self.overlay {
+            Some(Overlay::SessionMenu(menu)) => {
+                if let Some(row) = row {
+                    self.choose_session_action(row);
+                } else if let Some(row) = hovered {
+                    menu.selected = row;
+                }
+            }
             Some(Overlay::LaunchMenu(_)) => {
                 if let Some(row) = row {
                     self.launch_agent(row);
@@ -1493,6 +1526,14 @@ impl App {
                 Some(Hit::Detach) => return self.perform(Action::Detach),
                 _ => {}
             }
+        }
+        if button == MouseButton::Right && matches!(self.hit_at(position), Some(Hit::Session)) {
+            self.overlay = Some(Overlay::SessionMenu(SessionMenu {
+                selected: 0,
+                column: position.x,
+            }));
+            self.dirty = true;
+            return;
         }
         let Some((block_id, area)) = self.pane_at(position) else {
             let borders = self.top().into_iter().flat_map(|view| &view.placed);
@@ -2082,6 +2123,14 @@ impl App {
     }
 
     // ── Agents and pickers ──────────────────────────────────────────────────
+
+    fn choose_session_action(&mut self, index: usize) {
+        self.overlay = None;
+        self.dirty = true;
+        if let Some((_, _, action)) = SESSION_MENU.get(index) {
+            self.perform(*action);
+        }
+    }
 
     fn launch_agent(&mut self, index: usize) {
         let Some(tool) = LAUNCHABLE.get(index) else {

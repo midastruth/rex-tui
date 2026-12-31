@@ -16,7 +16,7 @@ use crate::agents::{LAUNCHABLE, SESSION_PREFIX};
 use crate::app::{App, Hit, ViewState};
 use crate::keys::{BINDINGS, COPY_MODE_HELP, PREFIX};
 use crate::layout::{PlacedLayer, centered, inner};
-use crate::overlay::{Overlay, Picker, PickerKind};
+use crate::overlay::{Overlay, Picker, PickerKind, SESSION_MENU, SessionMenu};
 use crate::pane::Pane;
 
 const BACKGROUND: Color = Color::Indexed(0);
@@ -76,6 +76,9 @@ pub fn draw(app: &App, buffer: &mut Buffer) -> Drawn {
     match &app.overlay {
         Some(Overlay::LaunchMenu(menu)) => {
             draw_launch_menu(menu.selected, app.area, buffer, &mut drawn);
+        }
+        Some(Overlay::SessionMenu(menu)) => {
+            draw_session_menu(menu, app.area, buffer, &mut drawn);
         }
         Some(Overlay::Picker(picker)) => draw_picker(picker, app.area, buffer, &mut drawn),
         Some(Overlay::Help { scroll }) => draw_help(*scroll, app.area, buffer, &mut drawn),
@@ -527,8 +530,13 @@ fn tab(app: &App, view: &ViewState, index: usize) -> Vec<Segment> {
 
 fn draw_launch_menu(selected: usize, area: Rect, buffer: &mut Buffer, drawn: &mut Drawn) {
     let title = " Launch agent ";
+    let rows: Vec<String> = LAUNCHABLE
+        .iter()
+        .enumerate()
+        .map(|(index, tool)| format!(" {tool:<8} ({})", index + 1))
+        .collect();
     let width = title.len() as u16 + 2;
-    let height = LAUNCHABLE.len() as u16 + 2;
+    let height = rows.len() as u16 + 2;
     let frame = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
         y: area.y + area.height.saturating_sub(height) / 2,
@@ -536,6 +544,32 @@ fn draw_launch_menu(selected: usize, area: Rect, buffer: &mut Buffer, drawn: &mu
         height,
     }
     .intersection(area);
+    draw_menu(frame, title, &rows, selected, buffer, drawn);
+}
+
+/// Opens upwards from the status line, where the click was.
+fn draw_session_menu(menu: &SessionMenu, area: Rect, buffer: &mut Buffer, drawn: &mut Drawn) {
+    let rows = SESSION_MENU.map(|(label, key, _)| format!(" {label:<15} ({key}) "));
+    let width = rows[0].len() as u16 + 2;
+    let height = rows.len() as u16 + 2;
+    let frame = Rect {
+        x: menu.column.min(area.right().saturating_sub(width)),
+        y: area.bottom().saturating_sub(height + 1),
+        width,
+        height,
+    }
+    .intersection(area);
+    draw_menu(frame, "", &rows, menu.selected, buffer, drawn);
+}
+
+fn draw_menu(
+    frame: Rect,
+    title: &str,
+    rows: &[String],
+    selected: usize,
+    buffer: &mut Buffer,
+    drawn: &mut Drawn,
+) {
     draw_box(
         buffer,
         frame,
@@ -544,11 +578,7 @@ fn draw_launch_menu(selected: usize, area: Rect, buffer: &mut Buffer, drawn: &mu
         popup_style(),
     );
     let content = inner(frame);
-    for (index, tool) in LAUNCHABLE
-        .iter()
-        .enumerate()
-        .take(usize::from(content.height))
-    {
+    for (index, row) in rows.iter().enumerate().take(usize::from(content.height)) {
         let line = Rect {
             y: content.y + index as u16,
             height: 1,
@@ -560,13 +590,7 @@ fn draw_launch_menu(selected: usize, area: Rect, buffer: &mut Buffer, drawn: &mu
             popup_style()
         };
         fill(buffer, line, row_style);
-        put(
-            buffer,
-            line,
-            0,
-            &format!(" {tool:<8} ({})", index + 1),
-            row_style,
-        );
+        put(buffer, line, 0, row, row_style);
         drawn.hits.push((line, Hit::Row(index)));
     }
     drawn.cursor = None;
