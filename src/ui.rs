@@ -16,6 +16,7 @@ use crate::agents::{LAUNCHABLE, SESSION_PREFIX};
 use crate::app::{App, Hit, ViewState};
 use crate::keys::{BINDINGS, COPY_MODE_HELP, PREFIX};
 use crate::layout::{PlacedLayer, centered, inner};
+use crate::outer::underline;
 use crate::overlay::{Overlay, Picker, PickerKind, SESSION_MENU, SessionMenu};
 use crate::pane::Pane;
 
@@ -220,13 +221,16 @@ fn draw_term(
             (Flags::DIM, Modifier::DIM),
             (Flags::ITALIC, Modifier::ITALIC),
             (Flags::INVERSE, Modifier::REVERSED),
-            (Flags::ALL_UNDERLINES, Modifier::UNDERLINED),
             (Flags::STRIKEOUT, Modifier::CROSSED_OUT),
             (Flags::HIDDEN, Modifier::HIDDEN),
         ] {
             if cell.flags.intersects(flag) {
                 cell_style = cell_style.add_modifier(modifier);
             }
+        }
+        cell_style = cell_style.add_modifier(underline(cell.flags));
+        if let Some(color) = cell.underline_color().and_then(convert_color) {
+            cell_style = cell_style.underline_color(color);
         }
         if selection.is_some_and(|range| range.contains(point)) {
             cell_style = highlight();

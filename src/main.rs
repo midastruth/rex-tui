@@ -3,6 +3,7 @@ mod app;
 mod keys;
 mod layout;
 mod margins;
+mod outer;
 mod overlay;
 mod pane;
 mod proto;
@@ -29,11 +30,11 @@ use crossterm::terminal::{
 use crossterm::{execute, terminal};
 use futures_util::StreamExt;
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use tokio::sync::mpsc;
 
 use crate::app::{App, Message, Opened, Output, list_sessions};
+use crate::outer::Outer;
 use crate::server::Server;
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(8);
@@ -157,7 +158,7 @@ async fn run() -> Result<()> {
     let mut area = Rect::new(0, 0, width, height);
     let farewell = {
         let _screen = Screen::enter()?;
-        let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+        let mut terminal = Terminal::new(Outer::new(stdout()))?;
         let mut input = EventStream::new();
         // Each server gets a fresh state, so nothing of the last one is left.
         loop {
@@ -193,7 +194,7 @@ enum End {
 
 async fn event_loop(
     app: &mut App,
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    terminal: &mut Terminal<Outer<std::io::Stdout>>,
     input: &mut EventStream,
     mut messages: mpsc::UnboundedReceiver<Message>,
     mut output: mpsc::Receiver<Output>,
@@ -236,7 +237,7 @@ async fn event_loop(
 
 fn draw(
     app: &mut App,
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    terminal: &mut Terminal<Outer<std::io::Stdout>>,
     cursor_shape: &mut CursorShape,
 ) -> Result<()> {
     let mut drawn = None;
