@@ -19,7 +19,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::agents::{self, LAUNCHABLE, State};
 use crate::app::{App, Hit, ViewState};
 use crate::graphics::{Graphics, PLACEHOLDER, Part, PlaceholderReader};
-use crate::keys::{Action, BINDINGS, COPY_MODE_HELP, PREFIX};
+use crate::keys::{self, Action, BINDINGS, COPY_MODE_HELP, PREFIX};
 use crate::layout::{PlacedLayer, centered, inner};
 use crate::outer::underline;
 use crate::overlay::{Help, Overlay, Picker, PickerKind, SESSION_MENU, SessionMenu};
@@ -92,6 +92,7 @@ pub fn draw(app: &App, buffer: &mut Buffer) -> Drawn {
         }
         Some(Overlay::Picker(picker)) => draw_picker(picker, app.area, buffer, &mut drawn),
         Some(Overlay::Help(help)) => draw_help(help, app.area, buffer, &mut drawn),
+        None if app.shows_hints => draw_hints(app, buffer, &mut drawn),
         None => {}
     }
     draw_message_line(app, buffer, &mut drawn);
@@ -710,6 +711,73 @@ fn draw_menu(
 }
 
 const MIN_PREVIEW_WIDTH: u16 = 80;
+
+/// The usual width of a column of hints, the least, and the space before each.
+/// The look follows which-key.nvim as cosmos-nvim sets it up.
+const HINT_WIDTH: u16 = 27;
+const MIN_HINT_WIDTH: u16 = 20;
+const HINT_SPACING: u16 = 3;
+
+/// The keys that can follow the prefix, above the status line.
+fn draw_hints(app: &App, buffer: &mut Buffer, drawn: &mut Drawn) {
+    let label = app.views.last().map_or("", |view| &view.session.label);
+    let hints = keys::hints(app.views.len() > 1, agents::is_managed(label));
+    let area = app.area;
+    let rows_in = |columns| (hints.len() as u16).div_ceil(columns);
+    // An empty line above, the footer with one above it, and the status line.
+    let room = area.height.saturating_sub(4);
+    let mut columns = (area.width / (HINT_WIDTH + HINT_SPACING)).max(1);
+    // On a small terminal, rather cut the notes than leave out keys.
+    while rows_in(columns) > room && area.width / (columns + 1) >= MIN_HINT_WIDTH {
+        columns += 1;
+    }
+    let column_width = area.width / columns;
+    let rows = rows_in(columns);
+    let height = rows.min(room) + 3;
+    let frame = Rect {
+        y: area.bottom().saturating_sub(height + 1),
+        height,
+        ..area
+    };
+    if room == 0 {
+        return;
+    }
+    drawn.cursor = None;
+    fill(buffer, frame, popup_style());
+    // Many themes have a `MUTED` too close to the background to read.
+    let muted = popup_style().add_modifier(Modifier::DIM);
+    let shown = height - 3;
+    for (index, column) in hints.chunks(usize::from(rows)).enumerate() {
+        let key_width = column.iter().map(|hint| hint.key.width()).max();
+        let key_width = key_width.unwrap_or(0) as u16;
+        for (row, hint) in column.iter().take(usize::from(shown)).enumerate() {
+            let line = Rect {
+                x: frame.x + index as u16 * column_width,
+                y: frame.y + 1 + row as u16,
+                width: column_width,
+                height: 1,
+            };
+            let start = HINT_SPACING + key_width - hint.key.width() as u16;
+            let end = put(buffer, line, start, hint.key, popup_style().fg(ACCENT));
+            let end = put(buffer, line, end + 1, "➜", muted);
+            put_cut(buffer, line, end + 1, hint.note, popup_style().fg(RED));
+        }
+    }
+    let footer = Rect {
+        y: frame.bottom() - 1,
+        height: 1,
+        ..frame
+    };
+    put(buffer, footer, 1, PREFIX, popup_style().fg(GREEN));
+    let mut column = footer
+        .width
+        .saturating_sub("esc close  ? all keys".len() as u16)
+        / 2;
+    for (key, what) in [("esc", "close"), ("?", "all keys")] {
+        column = put(buffer, footer, column, key, popup_style().fg(ACCENT));
+        column = put(buffer, footer, column + 1, what, muted) + 2;
+    }
+}
 
 /// The picker's box, its list, and its preview; also used to size previews.
 pub fn picker_areas(area: Rect) -> (Rect, Rect, Rect) {

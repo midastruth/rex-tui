@@ -38,6 +38,8 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const ANIMATION_INTERVAL: Duration = Duration::from_millis(250);
 const RESIZE_STEP: i32 = 5;
 const WHEEL_LINES: i32 = 5;
+/// How long after the prefix its keys show up. which-key.nvim waits as long.
+const HINTS_DELAY: Duration = Duration::from_millis(200);
 const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
 const SHELL: &str = "com.superlogical.terminal.shell";
 
@@ -174,6 +176,9 @@ pub struct App {
     /// Views of sessions that are not on screen, for the session list.
     session_views: HashMap<String, SessionView>,
     prefix_pressed: bool,
+    /// When to show the keys that can follow the prefix.
+    hints_due: Option<Instant>,
+    pub shows_hints: bool,
     drag: Option<Drag>,
     copied: String,
     outer_focused: bool,
@@ -222,6 +227,8 @@ impl App {
             directories: HashMap::new(),
             session_views: HashMap::new(),
             prefix_pressed: false,
+            hints_due: None,
+            shows_hints: false,
             drag: None,
             copied: String::new(),
             outer_focused: true,
@@ -1010,6 +1017,7 @@ impl App {
 
     fn reconnect(&mut self) {
         self.connected = false;
+        self.end_prefix();
         self.message = Some((
             "Rex server connection lost, reconnecting…".to_string(),
             Instant::now() + REMOTE_RECONNECT_TIME,
@@ -1103,6 +1111,9 @@ impl App {
         if let Some((_, until)) = &self.message {
             deadline = deadline.min(*until);
         }
+        if let Some(due) = self.hints_due {
+            deadline = deadline.min(due);
+        }
         self.panes
             .values()
             .filter_map(Pane::next_deadline)
@@ -1117,6 +1128,11 @@ impl App {
             .is_some_and(|(_, until)| *until <= now)
         {
             self.message = None;
+            self.dirty = true;
+        }
+        if self.hints_due.is_some_and(|due| due <= now) {
+            self.hints_due = None;
+            self.shows_hints = true;
             self.dirty = true;
         }
         if self.agents.any_working() && self.next_animation <= now {
@@ -1265,7 +1281,7 @@ impl App {
             self.overlay_key(event);
             return;
         }
-        if std::mem::take(&mut self.prefix_pressed) {
+        if self.end_prefix() {
             if let Some(action) = keys::lookup(event, true) {
                 self.perform(action);
             }
@@ -1273,6 +1289,7 @@ impl App {
         }
         if keys::is_prefix(event) {
             self.prefix_pressed = true;
+            self.hints_due = Some(Instant::now() + HINTS_DELAY);
             return;
         }
         if let Some(action) = keys::lookup(event, false) {
@@ -1287,6 +1304,15 @@ impl App {
             return;
         }
         self.send_key(event);
+    }
+
+    /// Stop waiting for the key after the prefix. Returns whether it was awaited.
+    fn end_prefix(&mut self) -> bool {
+        self.hints_due = None;
+        if std::mem::take(&mut self.shows_hints) {
+            self.dirty = true;
+        }
+        std::mem::take(&mut self.prefix_pressed)
     }
 
     /// Type a key. The server picks the focused block itself, in order with the
@@ -1573,6 +1599,13 @@ impl App {
         }
         if self.overlay.is_some() {
             self.overlay_mouse(event, position);
+            return;
+        }
+        if self.shows_hints {
+            // They cover panes, which a click must not reach.
+            if matches!(event.kind, MouseEventKind::Down(_)) {
+                self.end_prefix();
+            }
             return;
         }
         match event.kind {
