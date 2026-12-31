@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU16;
+use std::ops::Range;
 
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
@@ -15,13 +16,13 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
-use crate::agents::{LAUNCHABLE, SESSION_PREFIX};
+use crate::agents::{BLOCKED_ICON, LAUNCHABLE, SESSION_PREFIX};
 use crate::app::{App, Hit, ViewState};
 use crate::graphics::{Graphics, PLACEHOLDER, Part, PlaceholderReader};
-use crate::keys::{BINDINGS, COPY_MODE_HELP, PREFIX};
+use crate::keys::{Action, BINDINGS, COPY_MODE_HELP, PREFIX};
 use crate::layout::{PlacedLayer, centered, inner};
 use crate::outer::underline;
-use crate::overlay::{Overlay, Picker, PickerKind, SESSION_MENU, SessionMenu};
+use crate::overlay::{Help, Overlay, Picker, PickerKind, SESSION_MENU, SessionMenu};
 use crate::pane::Pane;
 
 const BACKGROUND: Color = Color::Indexed(0);
@@ -89,7 +90,7 @@ pub fn draw(app: &App, buffer: &mut Buffer) -> Drawn {
             draw_session_menu(menu, app.area, buffer, &mut drawn);
         }
         Some(Overlay::Picker(picker)) => draw_picker(picker, app.area, buffer, &mut drawn),
-        Some(Overlay::Help { scroll }) => draw_help(*scroll, app.area, buffer, &mut drawn),
+        Some(Overlay::Help(help)) => draw_help(help, app.area, buffer, &mut drawn),
         None => {}
     }
     draw_message_line(app, buffer, &mut drawn);
@@ -448,34 +449,81 @@ fn draw_status_line(app: &App, view: &ViewState, buffer: &mut Buffer, hits: &mut
         return;
     }
     fill(buffer, line, style(FOREGROUND, Color::Reset));
-    let left = status_left(app, view);
-    let right = status_right(app, view);
-    let right_width = segments_width(&right).min(line.width);
-    let left_end = put_segments(buffer, line, 0, left, hits);
-
-    // Keep the active tab in view when there are more tabs than room.
     let tabs: Vec<Vec<Segment>> = (0..view.session.windows.len())
         .map(|index| tab(app, view, index))
         .collect();
     let widths: Vec<u16> = tabs.iter().map(|tab| segments_width(tab)).collect();
-    let room = line.width.saturating_sub(left_end + right_width);
     let active = view.session.active_index().unwrap_or(0);
-    let mut first = 0;
-    while first < active && widths[first..=active].iter().sum::<u16>() > room {
-        first += 1;
+
+    // On a narrow terminal the active tab matters more than the user and the badges.
+    let mut left = status_left(app, view, true);
+    let mut right = status_right(app, view);
+    let tab_width = widths.get(active).copied().unwrap_or(0) + 2 * MORE_WIDTH;
+    let is_full = |left: &[Segment], right: &[Segment]| {
+        segments_width(left) + segments_width(right) + tab_width > line.width
+    };
+    if is_full(&left, &right) {
+        left = status_left(app, view, false);
+        if is_full(&left, &right) {
+            right.clear();
+        }
     }
+    let right_width = segments_width(&right).min(line.width);
+    let left_end = put_segments(buffer, line, 0, left, hits);
+
+    let room = line.width.saturating_sub(left_end + right_width);
     let tab_line = Rect {
         width: left_end + room,
         ..line
     };
-    let mut column = left_end;
-    for tab in tabs.into_iter().skip(first) {
+    let shown = visible_tabs(&widths, active, room);
+    let hidden = |range: Range<usize>, text: String| {
+        let hit = Some(Hit::MoreWindows);
+        let text = if range.is_empty() {
+            String::new()
+        } else {
+            text
+        };
+        let mut windows = view.session.windows[range].iter();
+        let rings = windows.any(|window| app.bells.contains(&window.window_id));
+        let color = if rings { RED } else { ACCENT };
+        vec![Segment {
+            hit,
+            ..segment(text, style(color, Color::Reset))
+        }]
+    };
+    let before = hidden(0..shown.start, format!(" ‹{} ", shown.start));
+    let after = shown.end..tabs.len();
+    let after = hidden(after.clone(), format!(" {}› ", after.len()));
+    let mut column = put_segments(buffer, tab_line, left_end, before, hits);
+    for tab in tabs.into_iter().take(shown.end).skip(shown.start) {
         column = put_segments(buffer, tab_line, column, tab, hits);
     }
+    put_segments(buffer, tab_line, column, after, hits);
     put_segments(buffer, line, line.width - right_width, right, hits);
 }
 
-fn status_left(app: &App, view: &ViewState) -> Vec<Segment> {
+/// Room for the count of tabs that don't fit, on one side.
+const MORE_WIDTH: u16 = 4;
+
+/// The tabs to show: all if they fit, or else as many as fit around the active one.
+fn visible_tabs(widths: &[u16], active: usize, room: u16) -> Range<usize> {
+    let total = |range: Range<usize>| widths[range].iter().map(|w| u32::from(*w)).sum::<u32>();
+    if active >= widths.len() || total(0..widths.len()) <= u32::from(room) {
+        return 0..widths.len();
+    }
+    let room = u32::from(room.saturating_sub(2 * MORE_WIDTH));
+    let mut shown = active..active + 1;
+    while shown.start > 0 && total(shown.start - 1..shown.end) <= room {
+        shown.start -= 1;
+    }
+    while shown.end < widths.len() && total(shown.start..shown.end + 1) <= room {
+        shown.end += 1;
+    }
+    shown
+}
+
+fn status_left(app: &App, view: &ViewState, with_identity: bool) -> Vec<Segment> {
     let window = view.session.active_index().unwrap_or(0);
     let pane = view
         .session
@@ -485,16 +533,28 @@ fn status_left(app: &App, view: &ViewState) -> Vec<Segment> {
             window.blocks().position(|block| &block.block_id == focused)
         })
         .unwrap_or(0);
+    let zoomed = view.session.active_window().is_some_and(|window| {
+        window.zoomed_block_id.is_some() || window.tiled_zoomed_block_id.is_some()
+    });
+    let zoom = if zoomed { "Z " } else { "" };
+    // The colour changes while the prefix waits for its key.
+    let on_top = app.views.last().map(|top| &top.session.session_id);
+    let waiting = app.prefix_pressed && on_top == Some(&view.session.session_id);
+    let color = if waiting { ACCENT } else { FOREGROUND };
     let bold = Modifier::BOLD;
+    let session = Segment {
+        hit: Some(Hit::Session),
+        ..segment(
+            format!(" {}:{window}.{} {zoom}", view.session.label, pane + 1),
+            style(BACKGROUND, color).add_modifier(bold),
+        )
+    };
+    if !with_identity {
+        return vec![session, segment(ARROW_RIGHT, style(color, Color::Reset))];
+    }
     vec![
-        Segment {
-            hit: Some(Hit::Session),
-            ..segment(
-                format!(" {}:{window}.{} ", view.session.label, pane + 1),
-                style(BACKGROUND, FOREGROUND).add_modifier(bold),
-            )
-        },
-        segment(ARROW_RIGHT, style(FOREGROUND, MUTED)),
+        session,
+        segment(ARROW_RIGHT, style(color, MUTED)),
         Segment {
             hit: Some(Hit::Server),
             ..segment(
@@ -528,10 +588,23 @@ fn status_right(app: &App, view: &ViewState) -> Vec<Segment> {
     } else {
         summary
     };
-    segments.push(Segment {
+    // An agent that waits for an answer stands out like a window with a bell.
+    let alarm = style(BACKGROUND, RED).add_modifier(Modifier::BOLD);
+    let blocked = summary
+        .strip_prefix("agents ")
+        .and_then(|counts| counts.split_once(BLOCKED_ICON));
+    let parts = match blocked {
+        Some((count, rest)) => vec![
+            ("agents ".to_string(), text),
+            (format!("{count}{BLOCKED_ICON}"), alarm),
+            (rest.to_string(), text),
+        ],
+        None => vec![(summary, text)],
+    };
+    segments.extend(parts.into_iter().map(|(part, style)| Segment {
         hit: Some(Hit::AgentPicker),
-        ..segment(summary, text)
-    });
+        ..segment(part, style)
+    }));
     segments.push(segment(" ", text));
     if managed {
         segments.push(segment(DIVIDER, text));
@@ -649,11 +722,18 @@ fn draw_menu(
     drawn.cursor = None;
 }
 
+const MIN_PREVIEW_WIDTH: u16 = 80;
+
 /// The picker's box, its list, and its preview; also used to size previews.
 pub fn picker_areas(area: Rect) -> (Rect, Rect, Rect) {
     let frame = centered(area, 90, 90);
     let content = inner(frame);
-    let preview_width = (u32::from(content.width) * 62 / 100) as u16;
+    // A narrow terminal has room for the list only.
+    let preview_width = if content.width < MIN_PREVIEW_WIDTH {
+        0
+    } else {
+        (u32::from(content.width) * 62 / 100) as u16
+    };
     let list = Rect {
         width: content.width - preview_width,
         ..content
@@ -718,11 +798,22 @@ fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Dra
     );
     let help = match picker.kind {
         PickerKind::Agents => "enter open · ^x kill · ^r kill all idle",
-        PickerKind::Servers => "enter connect",
+        PickerKind::Servers => "enter connect · type ssh://… to add",
         _ => "enter switch · ^x kill",
     };
     put(buffer, row(list.height - 1), 0, help, muted);
 
+    if matches.is_empty() {
+        let text = match picker.kind {
+            _ if !picker.rows.is_empty() => "No matches",
+            PickerKind::Agents => "No agents running. M-i launches one.",
+            _ => "",
+        };
+        put(buffer, row(3), 2, text, popup_style());
+    }
+    let words = picker.words();
+    let text_width = matches.iter().map(|row| row.text.width()).max();
+    let text_width = text_width.unwrap_or(0) as u16;
     let visible = usize::from(list.height - 3);
     let first = (picker.selected + 1).saturating_sub(visible);
     for (index, entry) in matches.iter().enumerate().skip(first).take(visible) {
@@ -741,7 +832,18 @@ fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Dra
             if selected { "▌ " } else { "  " },
             row_style,
         );
-        put(buffer, line, 2, &entry.text, row_style);
+        let end = put_cut(buffer, line, 2, &entry.text, row_style);
+        mark_words(buffer, line, 2, &entry.text, &words, selected);
+        // Without a preview, what would be above it can go on the row.
+        let detail = if preview.width == 0 && entry.detail.is_empty() {
+            &entry.heading
+        } else {
+            &entry.detail
+        };
+        if !detail.is_empty() {
+            let start = end.max(2 + text_width) + 2;
+            put_cut(buffer, line, start, detail, row_style);
+        }
         drawn.hits.push((line, Hit::Row(index)));
     }
 
@@ -750,11 +852,26 @@ fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Dra
             buffer[(preview.x, y)].set_symbol("│").set_style(muted);
         }
     }
-    let screen = Rect {
+    let mut screen = Rect {
         x: preview.x + 1,
         width: preview.width.saturating_sub(1),
         ..preview
     };
+    let heading = picker.current().map_or("", |row| row.heading.as_str());
+    if !heading.is_empty() && screen.width > 0 && screen.height > 2 {
+        let line = Rect {
+            height: 1,
+            ..screen
+        };
+        put_cut(buffer, line, 1, heading, popup_style().fg(ACCENT));
+        mark_words(buffer, line, 1, heading, &words, false);
+        for x in screen.x..screen.right() {
+            buffer[(x, screen.y + 1)].set_symbol("─").set_style(muted);
+        }
+        buffer[(preview.x, screen.y + 1)].set_symbol("├");
+        screen.y += 2;
+        screen.height -= 2;
+    }
     if picker.kind == PickerKind::Servers {
         for (y, line) in SERVER_HELP.iter().enumerate() {
             if y < usize::from(screen.height) {
@@ -783,52 +900,218 @@ fn last_used_row(term: &Term<VoidListener>) -> i32 {
         .unwrap_or(0)
 }
 
-pub fn help_lines() -> Vec<String> {
-    let mut lines: Vec<String> = BINDINGS
-        .iter()
-        .map(|binding| {
-            let prefix = if binding.needs_prefix { PREFIX } else { "" };
-            format!("{prefix:<9}{:<15}{}", binding.key, binding.note)
+/// Keys and what they do.
+struct HelpEntry {
+    keys: String,
+    note: String,
+    section: &'static str,
+}
+
+const HELP_KEYS_WIDTH: usize = 32;
+
+/// Every key once: keys that do the same share a line.
+fn help_entries() -> Vec<HelpEntry> {
+    // For each note: its section, its keys after the prefix, and its other keys.
+    let mut entries: Vec<(&str, &str, Vec<&str>, Vec<&str>)> = Vec::new();
+    for binding in BINDINGS {
+        let (note, key) = match binding.action {
+            Action::SelectWindow(0) if binding.needs_prefix => ("Switch to window 0 to 9", "0…9"),
+            Action::SelectWindow(0) => ("Switch to window 0 to 9", "M-0…9"),
+            Action::SelectWindow(_) => continue,
+            _ => (binding.note, binding.key),
+        };
+        let index = entries.iter().position(|entry| entry.1 == note);
+        let index = index.unwrap_or_else(|| {
+            entries.push((binding.action.section(), note, Vec::new(), Vec::new()));
+            entries.len() - 1
+        });
+        if binding.needs_prefix {
+            entries[index].2.push(key);
+        } else {
+            entries[index].3.push(key);
+        }
+    }
+    let mut sections: Vec<&str> = Vec::new();
+    for entry in &entries {
+        if !sections.contains(&entry.0) {
+            sections.push(entry.0);
+        }
+    }
+    let position = |section| sections.iter().position(|other| *other == section);
+    entries.sort_by_key(|entry| position(entry.0));
+    let mut lines: Vec<HelpEntry> = entries
+        .into_iter()
+        .map(|(section, note, after_prefix, direct)| {
+            let mut keys = direct;
+            let prefixed = format!("{PREFIX} {}", after_prefix.join(" "));
+            if !after_prefix.is_empty() {
+                keys.push(&prefixed);
+            }
+            HelpEntry {
+                keys: keys.join(", "),
+                note: note.to_string(),
+                section,
+            }
         })
         .collect();
-    lines.push(String::new());
-    lines.push("Copy mode".to_string());
-    lines.extend(
-        COPY_MODE_HELP
-            .iter()
-            .map(|(keys, note)| format!("         {keys:<21}{note}")),
-    );
+    lines.extend(COPY_MODE_HELP.iter().map(|(keys, note)| HelpEntry {
+        keys: keys.to_string(),
+        note: note.to_string(),
+        section: "In copy mode",
+    }));
     lines
 }
 
-fn draw_help(scroll: usize, area: Rect, buffer: &mut Buffer, drawn: &mut Drawn) {
-    let frame = centered(area, 80, 70);
-    draw_box(
-        buffer,
-        frame,
-        "Rex keybindings",
-        style(ACCENT, BACKGROUND),
-        popup_style(),
-    );
+enum HelpLine {
+    Blank,
+    Heading(&'static str),
+    Keys(HelpEntry),
+}
+
+/// The entries that hold every word, below their headings.
+fn help_found(words: &[String]) -> Vec<HelpLine> {
+    let mut lines = Vec::new();
+    let mut section = "";
+    for entry in help_entries() {
+        let text = format!("{} {} {}", entry.keys, entry.note, entry.section).to_lowercase();
+        if !words.iter().all(|word| text.contains(word)) {
+            continue;
+        }
+        if entry.section != section {
+            if !lines.is_empty() {
+                lines.push(HelpLine::Blank);
+            }
+            section = entry.section;
+            lines.push(HelpLine::Heading(section));
+        }
+        lines.push(HelpLine::Keys(entry));
+    }
+    lines
+}
+
+/// The key list as text, for `rex-tui keys`.
+pub fn help_lines() -> Vec<String> {
+    let text = |line| match line {
+        HelpLine::Blank => String::new(),
+        HelpLine::Heading(section) => section.to_string(),
+        HelpLine::Keys(entry) => format!("  {:<HELP_KEYS_WIDTH$}{}", entry.keys, entry.note),
+    };
+    help_found(&[]).into_iter().map(text).collect()
+}
+
+fn help_area(area: Rect) -> (Rect, Rect) {
+    let width = if area.width < 100 { 96 } else { 80 };
+    let frame = centered(area, width, 70);
     let content = inner(frame);
-    for (line, y) in help_lines()
-        .iter()
-        .skip(scroll)
+    let height = content.height.saturating_sub(1);
+    (frame, Rect { height, ..content })
+}
+
+/// How many lines the key list shows, and how far it can scroll.
+pub fn help_scroll(help: &Help, area: Rect) -> (usize, usize) {
+    let page = usize::from(help_area(area).1.height);
+    let count = help_found(&help.words()).len();
+    (page, count.saturating_sub(page))
+}
+
+fn draw_help(help: &Help, area: Rect, buffer: &mut Buffer, drawn: &mut Drawn) {
+    let (frame, content) = help_area(area);
+    let border = style(ACCENT, BACKGROUND);
+    draw_box(buffer, frame, " Rex keybindings ", border, popup_style());
+    drawn.cursor = None;
+    if content.is_empty() {
+        return;
+    }
+    let words = help.words();
+    let lines = help_found(&words);
+    let count = lines.len();
+    let accent = popup_style().fg(ACCENT);
+    for (entry, y) in lines
+        .into_iter()
+        .skip(help.scroll)
         .zip(content.y..content.bottom())
     {
-        put(
-            buffer,
-            Rect {
-                y,
-                height: 1,
-                ..content
-            },
-            0,
-            line,
-            popup_style(),
-        );
+        let line = Rect {
+            y,
+            height: 1,
+            ..content
+        };
+        match entry {
+            HelpLine::Blank => {}
+            HelpLine::Heading(section) => {
+                let heading = accent.add_modifier(Modifier::BOLD);
+                put(buffer, line, 1, section, heading);
+            }
+            HelpLine::Keys(entry) => {
+                let end = put(buffer, line, 3, &entry.keys, popup_style().fg(YELLOW));
+                let column = end.max(3 + HELP_KEYS_WIDTH as u16 - 2) + 2;
+                put_cut(buffer, line, column, &entry.note, popup_style());
+            }
+        }
     }
-    drawn.cursor = None;
+    let muted = popup_style().fg(MUTED);
+    if count == 0 {
+        put(buffer, content, 3, "No matches", popup_style());
+    }
+    let footer = Rect {
+        y: content.bottom(),
+        height: 1,
+        ..content
+    };
+    let query: String = help.query.text.iter().collect();
+    if help.typing || !query.is_empty() {
+        let end = put(buffer, footer, 1, "/", accent);
+        put(buffer, footer, end, &query, popup_style());
+        if help.typing {
+            let before: String = help.query.text[..help.query.cursor].iter().collect();
+            let column = (end + before.width() as u16).min(footer.width - 1);
+            let position = Position::new(footer.x + column, footer.y);
+            drawn.cursor = Some((position, CursorShape::Block));
+        }
+    } else {
+        put(buffer, footer, 1, "/ search · j k scroll · q close", muted);
+    }
+    let last = (help.scroll + usize::from(content.height)).min(count);
+    if count > usize::from(content.height) {
+        let position = format!("{last}/{count} ");
+        let start = footer.width.saturating_sub(position.len() as u16);
+        put(buffer, footer, start, &position, muted);
+    }
+}
+
+/// Highlight the words of a query in text that was put at `column`.
+fn mark_words(
+    buffer: &mut Buffer,
+    line: Rect,
+    column: u16,
+    text: &str,
+    words: &[String],
+    selected: bool,
+) {
+    let characters: Vec<char> = text.chars().collect();
+    let lower: Vec<char> = characters
+        .iter()
+        .map(|character| character.to_lowercase().next().unwrap_or(*character))
+        .collect();
+    for word in words {
+        let word: Vec<char> = word.chars().collect();
+        for start in 0..lower.len() {
+            if !lower[start..].starts_with(&word) {
+                continue;
+            }
+            let width = |part: &[char]| part.iter().collect::<String>().width() as u16;
+            let from = column + width(&characters[..start]);
+            let to = from + width(&characters[start..start + word.len()]);
+            for x in from..to.min(line.width) {
+                let mark = if selected {
+                    Style::new().add_modifier(Modifier::UNDERLINED)
+                } else {
+                    Style::new().fg(YELLOW).add_modifier(Modifier::BOLD)
+                };
+                buffer[(line.x + x, line.y)].set_style(mark);
+            }
+        }
+    }
 }
 
 // ── Primitives ──────────────────────────────────────────────────────────────
@@ -841,6 +1124,16 @@ fn put(buffer: &mut Buffer, line: Rect, column: u16, text: &str, style: Style) -
     let room = usize::from(line.width - column);
     let (end, _) = buffer.set_stringn(line.x + column, line.y, text, room, style);
     end - line.x
+}
+
+/// Like `put`, with an ellipsis where the text is cut.
+fn put_cut(buffer: &mut Buffer, line: Rect, column: u16, text: &str, style: Style) -> u16 {
+    let end = put(buffer, line, column, text, style);
+    if column < line.width && usize::from(line.width - column) < text.width() {
+        put(buffer, line, line.width - 1, "…", style);
+        return line.width;
+    }
+    end
 }
 
 fn fill(buffer: &mut Buffer, area: Rect, style: Style) {
@@ -885,4 +1178,34 @@ fn draw_box(buffer: &mut Buffer, frame: Rect, title: &str, border: Style, conten
         title,
         border,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_active_tab_stays_in_view() {
+        let widths = [10; 6];
+        assert_eq!(visible_tabs(&widths, 5, 60), 0..6);
+        assert_eq!(visible_tabs(&widths, 0, 40), 0..3);
+        assert_eq!(visible_tabs(&widths, 3, 40), 1..4);
+        assert_eq!(visible_tabs(&widths, 5, 5), 5..6);
+        assert_eq!(visible_tabs(&[], 0, 5), 0..0);
+    }
+
+    #[test]
+    fn help_lists_every_key_once() {
+        let lines = help_lines();
+        for note in BINDINGS.iter().map(|binding| binding.note) {
+            let count = lines.iter().filter(|line| line.ends_with(note)).count();
+            let is_window = note.starts_with("Switch to window ");
+            assert_eq!(count, usize::from(!is_window), "{note}");
+        }
+        assert!(lines.contains(&format!(
+            "  {:<HELP_KEYS_WIDTH$}Split pane horizontally",
+            "M-S-Enter, C-Space | %"
+        )));
+        assert_eq!(help_found(&["zoom".to_string()]).len(), 2);
+    }
 }

@@ -115,6 +115,7 @@ def scenario(t: Harness) -> None:
     t.expect("dragging moves the border", r"^.{40}│", line=0)
     t.prefix("z")
     t.expect("prefix z zooms", r"^[^│]*$", line=0)
+    t.status("the status line says so", r"^ work:0\.\d Z ")
     t.prefix("z")
 
     t.keys("clear; seq 1 100", "Enter")
@@ -194,7 +195,20 @@ def scenario(t: Harness) -> None:
     t.status("bulk kill spares a blocked agent", r"No idle or finished agent")
     t.keys("C-x")
     t.expect("ctrl-x kills it", r"0/0")
+    t.expect("an empty list says what to do", r"No agents running\. M-i launches one\.")
+    t.keys("M-i")
+    t.expect("and M-i does it there too", r"┌ Launch agent ┐")
     t.keys("Escape")
+
+    t.prefix("?")
+    t.expect("prefix ? lists the keys by subject", r"^ +│ Panes +│")
+    t.keys("/", "zoom", "Enter")
+    t.expect("and searches them", r"C-Space z +Zoom pane")
+    t.keys("Escape")
+    t.expect("escape ends the search", r"^ +│ General +│")
+    t.keys("Escape")
+    t.expect("and then closes the list", r"^[^│]*$", line=12)
+
 
     t.mouse("<0;3;30M", "<0;3;30m")
     t.expect("clicking the session name lists sessions", r"┌ Sessions ")
@@ -226,6 +240,11 @@ def scenario(t: Harness) -> None:
 
     t.prefix("C")
     t.status("prefix C creates a session", r"^ (?!work)\S+:0\.1 ")
+    t.prefix("s")
+    t.expect("the session list counts windows", r"work +2 windows")
+    t.keys("work")
+    t.expect("and previews a session that is not on screen", r"│ ~/project ")
+    t.keys("Escape")
     t.keys("exit", "Enter")
     t.status("a session ends with its last pane", r"^ work:1\.1 ")
 

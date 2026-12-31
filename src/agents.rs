@@ -9,6 +9,7 @@ use serde_json::Value;
 pub const LAUNCHABLE: &[&str] = &["pi", "codex", "claude"];
 /// Sessions with this prefix are managed: they open in a popup.
 pub const SESSION_PREFIX: &str = "agent-";
+pub const BLOCKED_ICON: &str = "●";
 const WORKING_FRAMES: &[&str] = &["🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -144,7 +145,7 @@ impl Agents {
     /// The status-line fragment, such as `agents 1● 2🌕 1✓`.
     pub fn summary(&self, frame: usize) -> String {
         let icons = [
-            (State::Blocked, "●"),
+            (State::Blocked, BLOCKED_ICON),
             (State::Working, WORKING_FRAMES[frame % WORKING_FRAMES.len()]),
             (State::Done, "✓"),
         ];

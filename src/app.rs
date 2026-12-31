@@ -20,7 +20,7 @@ use crate::agents::{self, Agents, LAUNCHABLE, SESSION_PREFIX, State};
 use crate::keys::{self, Action, Direction};
 use crate::layout::{Border, PlacedLayer, SessionView, Window, centered, inner};
 use crate::overlay::{
-    Confirm, ConfirmAction, LaunchMenu, Overlay, Picker, PickerKind, PickerRow, Prompt,
+    Confirm, ConfirmAction, Help, LaunchMenu, Overlay, Picker, PickerKind, PickerRow, Prompt,
     PromptOutcome, PromptPurpose, SESSION_MENU, ServerRow, SessionMenu,
 };
 use crate::pane::{CopyOutcome, Pane, preview_term};
@@ -62,6 +62,7 @@ pub enum Message {
     OpenFailed(String),
     View(SessionView),
     Sessions(Vec<(String, String)>),
+    SessionViews(Vec<SessionView>),
     Snapshot {
         block_id: String,
         generation: u64,
@@ -112,6 +113,7 @@ pub enum Hit {
     Window(String),
     Session,
     Server,
+    MoreWindows,
     AgentLauncher,
     AgentPicker,
     Detach,
@@ -168,7 +170,9 @@ pub struct App {
     pub hits: Vec<(Rect, Hit)>,
     sessions: Vec<(String, String)>,
     directories: HashMap<String, String>,
-    prefix_pressed: bool,
+    /// Views of sessions that are not on screen, for the session list.
+    session_views: HashMap<String, SessionView>,
+    pub prefix_pressed: bool,
     drag: Option<Drag>,
     copied: String,
     outer_focused: bool,
@@ -215,6 +219,7 @@ impl App {
             hits: Vec::new(),
             sessions: Vec::new(),
             directories: HashMap::new(),
+            session_views: HashMap::new(),
             prefix_pressed: false,
             drag: None,
             copied: String::new(),
@@ -273,6 +278,32 @@ impl App {
     fn refresh_sessions(&self) {
         self.background(|connection| async move {
             Ok(Some(Message::Sessions(list_sessions(&connection).await?)))
+        });
+    }
+
+    /// Learn what the sessions that are not on screen hold.
+    fn refresh_session_views(&self) {
+        let sessions: Vec<String> = self
+            .sessions
+            .iter()
+            .map(|(session_id, _)| session_id.clone())
+            .filter(|id| !self.views.iter().any(|view| &view.session.session_id == id))
+            .collect();
+        self.background(|connection| async move {
+            // Ask for all of them before waiting for the first answer.
+            let calls: Vec<_> = sessions
+                .iter()
+                .map(|id| connection.call("session.view", json!({"session_id": id})))
+                .collect();
+            let mut views = Vec::new();
+            for call in calls {
+                // A session can end while it is being asked.
+                let Ok(reply) = call.await else { continue };
+                if let Ok(view) = serde_json::from_value(reply) {
+                    views.push(view);
+                }
+            }
+            Ok(Some(Message::SessionViews(views)))
         });
     }
 
@@ -642,6 +673,17 @@ impl App {
                 self.refresh_picker();
                 self.dirty = true;
             }
+            Message::SessionViews(views) => {
+                self.session_views = views
+                    .into_iter()
+                    .map(|view| (view.session_id.clone(), view))
+                    .collect();
+                self.refresh_picker();
+                let waiting = matches!(&self.overlay, Some(Overlay::Picker(picker)) if picker.preview.is_none());
+                if waiting {
+                    self.request_preview();
+                }
+            }
             Message::Snapshot {
                 block_id,
                 generation,
@@ -961,6 +1003,7 @@ impl App {
         self.message = None;
         self.panes.clear();
         self.sessions.clear();
+        self.session_views.clear();
         self.agents = Agents::default();
         self.directories.clear();
         self.bells.clear();
@@ -1065,9 +1108,12 @@ impl App {
                 }
             }
             self.request_preview();
-            if matches!(&self.overlay, Some(Overlay::Picker(picker)) if picker.kind == PickerKind::Agents)
-            {
-                self.refresh_picker();
+            if let Some(Overlay::Picker(picker)) = &self.overlay {
+                match picker.kind {
+                    PickerKind::Agents => self.refresh_picker(),
+                    PickerKind::Sessions => self.refresh_session_views(),
+                    _ => {}
+                }
             }
         }
     }
@@ -1162,6 +1208,7 @@ impl App {
             return;
         }
         if std::mem::take(&mut self.prefix_pressed) {
+            self.dirty = true;
             if let Some(action) = keys::lookup(event, true) {
                 self.perform(action);
             }
@@ -1169,6 +1216,7 @@ impl App {
         }
         if keys::is_prefix(event) {
             self.prefix_pressed = true;
+            self.dirty = true;
             return;
         }
         if let Some(action) = keys::lookup(event, false) {
@@ -1308,14 +1356,18 @@ impl App {
         self.dirty = true;
         let (code, modifiers) = keys::normalize(event);
         let control = modifiers.contains(KeyModifiers::CONTROL);
-        let toggles_picker = keys::lookup(event, false) == Some(Action::AgentPicker);
-        let help_page = usize::from(self.area.height / 2);
+        let shortcut = keys::lookup(event, false);
+        let toggles_picker = shortcut == Some(Action::AgentPicker);
+        let area = self.area;
         let Some(overlay) = &mut self.overlay else {
             return;
         };
         match overlay {
-            Overlay::Help { scroll } => {
-                let last = ui::help_lines().len().saturating_sub(1);
+            Overlay::Help(help) if help.typing => help.type_key(event),
+            Overlay::Help(help) => {
+                let (page, last) = ui::help_scroll(help, area);
+                let help_page = page / 2;
+                let scroll = &mut help.scroll;
                 *scroll = match code {
                     KeyCode::Char('j') | KeyCode::Down => *scroll + 1,
                     KeyCode::Char('k') | KeyCode::Up => scroll.saturating_sub(1),
@@ -1323,6 +1375,14 @@ impl App {
                     KeyCode::Char('u' | 'b') | KeyCode::PageUp => scroll.saturating_sub(help_page),
                     KeyCode::Char('g') => 0,
                     KeyCode::Char('G') => last,
+                    KeyCode::Char('/') => {
+                        help.typing = true;
+                        return;
+                    }
+                    KeyCode::Esc if !help.query.text.is_empty() => {
+                        *help = Help::new();
+                        return;
+                    }
                     KeyCode::Char('q') | KeyCode::Esc => {
                         self.overlay = None;
                         return;
@@ -1392,6 +1452,13 @@ impl App {
                     }
                     KeyCode::Char('c' | 'g') if control => {
                         self.overlay = None;
+                        return;
+                    }
+                    _ if picker.kind == PickerKind::Agents
+                        && shortcut == Some(Action::AgentLauncher) =>
+                    {
+                        self.overlay = None;
+                        self.perform(Action::AgentLauncher);
                         return;
                     }
                     KeyCode::Down => picker.step(1),
@@ -1507,9 +1574,11 @@ impl App {
                     menu.selected = row;
                 }
             }
-            Some(Overlay::LaunchMenu(_)) => {
+            Some(Overlay::LaunchMenu(menu)) => {
                 if let Some(row) = row {
                     self.launch_agent(row);
+                } else if let Some(row) = hovered {
+                    menu.selected = row;
                 }
             }
             Some(Overlay::Picker(picker)) => {
@@ -1524,9 +1593,9 @@ impl App {
                 picker.step(step);
                 self.request_preview();
             }
-            Some(Overlay::Help { scroll }) => {
-                let last = ui::help_lines().len() - 1;
-                *scroll = scroll.saturating_add_signed(step * 3).min(last);
+            Some(Overlay::Help(help)) => {
+                let (_, last) = ui::help_scroll(help, self.area);
+                help.scroll = help.scroll.saturating_add_signed(step * 3).min(last);
             }
             None => {}
         }
@@ -1538,6 +1607,7 @@ impl App {
             match self.hit_at(position) {
                 Some(Hit::Window(window_id)) => return self.focus_window(&window_id),
                 Some(Hit::Session) => return self.perform(Action::ChooseSession),
+                Some(Hit::MoreWindows) => return self.perform(Action::ChooseWindow),
                 Some(Hit::Server) => return self.perform(Action::ChooseServer),
                 Some(Hit::AgentLauncher) => return self.perform(Action::AgentLauncher),
                 Some(Hit::AgentPicker) => return self.perform(Action::AgentPicker),
@@ -1730,7 +1800,7 @@ impl App {
                 })))
             }),
             Action::Help => {
-                self.overlay = Some(Overlay::Help { scroll: 0 });
+                self.overlay = Some(Overlay::Help(Help::new()));
                 self.dirty = true;
             }
             Action::Split { horizontal, full } => {
@@ -2180,6 +2250,9 @@ impl App {
             });
             picker.selected = current.unwrap_or(0);
         }
+        if kind == PickerKind::Sessions {
+            self.refresh_session_views();
+        }
         self.request_preview();
         self.dirty = true;
     }
@@ -2207,24 +2280,24 @@ impl App {
         };
         let mut agents: Vec<_> = self.agents.by_block.iter().collect();
         agents.sort_by_key(|(block, agent)| (agent.state.rank(), agent.changed.elapsed(), *block));
-        let home = &self.link.home;
         agents
             .into_iter()
             .map(|(block_id, agent)| {
                 let label = label_of(&agent.session_id);
                 let managed = label.strip_prefix(SESSION_PREFIX);
-                let path = match agent.cwd.strip_prefix(home) {
-                    Some(rest) if !home.is_empty() => format!("~{rest}"),
-                    _ => agent.cwd.clone(),
-                };
                 PickerRow {
                     text: format!(
-                        "{}  {:<9} {:<14} {:>4}  {path} — {}",
+                        "{}  {:<9} {:<14} {:>4}",
                         agent.state.label(),
                         managed.unwrap_or(&agent.tool),
                         base_name(&agent.cwd),
                         agents::humanize(agent.changed.elapsed().as_secs()),
-                        agent.state.description(),
+                    ),
+                    detail: String::new(),
+                    heading: format!(
+                        "{} · {}",
+                        self.short_path(&agent.cwd),
+                        agent.state.description()
                     ),
                     session_id: agent.session_id.clone(),
                     window_id: None,
@@ -2235,6 +2308,45 @@ impl App {
                 }
             })
             .collect()
+    }
+
+    fn short_path(&self, path: &str) -> String {
+        let home = &self.link.home;
+        match path.strip_prefix(home.as_str()) {
+            Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+                format!("~{rest}")
+            }
+            _ => path.to_string(),
+        }
+    }
+
+    /// Where a terminal is, for the line above its preview.
+    fn heading_of(&self, block_id: Option<&String>) -> String {
+        let directory = block_id.and_then(|block| self.directories.get(block));
+        directory.map_or(String::new(), |path| self.short_path(path))
+    }
+
+    /// The view of any session, on screen or not.
+    fn session_view(&self, session_id: &str) -> Option<&SessionView> {
+        let mut shown = self.views.iter().map(|view| &view.session);
+        shown
+            .find(|session| session.session_id == session_id)
+            .or_else(|| self.session_views.get(session_id))
+    }
+
+    /// How many windows a session has, and what its agents need.
+    fn session_detail(&self, session_id: &str) -> String {
+        let mut parts = Vec::new();
+        if let Some(view) = self.session_view(session_id) {
+            parts.push(count(view.windows.len(), "window"));
+        }
+        let agents = self.agents.by_block.values();
+        let state = agents
+            .filter(|agent| agent.session_id == session_id && agent.state != State::Unknown)
+            .map(|agent| agent.state)
+            .min_by_key(|state| state.rank());
+        parts.extend(state.map(|state| state.label().trim_end().to_string()));
+        parts.join("  ")
     }
 
     fn session_rows(&self) -> Vec<PickerRow> {
@@ -2250,6 +2362,8 @@ impl App {
                         ""
                     }
                 ),
+                detail: self.session_detail(session_id),
+                heading: self.heading_of(self.block_to_preview(session_id).as_ref()),
                 session_id: session_id.clone(),
                 window_id: None,
                 block_id: self.block_to_preview(session_id),
@@ -2261,12 +2375,9 @@ impl App {
     }
 
     fn block_to_preview(&self, session_id: &str) -> Option<String> {
-        let view = self
-            .views
-            .iter()
-            .find(|view| view.session.session_id == session_id);
-        let focused = view
-            .and_then(|view| view.session.focused_block())
+        let focused = self
+            .session_view(session_id)
+            .and_then(SessionView::focused_block)
             .map(str::to_string);
         focused.or_else(|| {
             let mut agents = self.agents.by_block.iter();
@@ -2286,11 +2397,9 @@ impl App {
             .iter()
             .enumerate()
             .map(|(index, window)| PickerRow {
-                text: format!(
-                    "{index}: {} ({} panes)",
-                    self.window_name(window),
-                    window.blocks().count()
-                ),
+                text: format!("{index}: {}", self.window_name(window)),
+                detail: count(window.blocks().count(), "pane"),
+                heading: self.heading_of(window.focused_block_id.as_ref()),
                 session_id: session.session_id.clone(),
                 window_id: Some(window.window_id.clone()),
                 block_id: window.focused_block_id.clone(),
@@ -2305,6 +2414,8 @@ impl App {
     fn server_rows(&self, query: &[char]) -> Vec<PickerRow> {
         let row = |text: String, server: Server, save| PickerRow {
             text,
+            detail: String::new(),
+            heading: String::new(),
             session_id: String::new(),
             window_id: None,
             block_id: None,
@@ -2721,6 +2832,11 @@ async fn stream_pane(
 }
 
 // ── Small helpers ───────────────────────────────────────────────────────────
+
+fn count(number: usize, what: &str) -> String {
+    let plural = if number == 1 { "" } else { "s" };
+    format!("{number} {what}{plural}")
+}
 
 fn base_name(path: &str) -> &str {
     match path.trim_end_matches('/').rsplit('/').next() {
