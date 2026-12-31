@@ -11,7 +11,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Term, TermMode, point_to_viewport};
 use alacritty_terminal::vte::ansi::{Color as TermColor, CursorShape, NamedColor};
-use ratatui::buffer::{Buffer, CellDiffOption};
+use ratatui::buffer::{Buffer, CellDiffOption, CellWidth};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
@@ -55,6 +55,7 @@ fn popup_style() -> Style {
 }
 
 pub struct Drawn {
+    /// Also where a hidden cursor is, as input methods open their window there.
     pub cursor: Option<(Position, CursorShape)>,
     pub hits: Vec<(Rect, Hit)>,
     /// The blocks and placements of the images on the screen.
@@ -309,10 +310,12 @@ fn draw_term(
             buffer[(position.x + 1, position.y)].reset();
         }
     }
-    let shape = content.cursor.shape;
-    let hidden = shape == CursorShape::Hidden && !term.mode().contains(TermMode::VI);
+    let mut shape = content.cursor.shape;
+    if shape == CursorShape::Hidden && term.mode().contains(TermMode::VI) {
+        shape = CursorShape::Block;
+    }
     let point = point_to_viewport(offset, content.cursor.point)?;
-    if hidden || point.line >= term.screen_lines() {
+    if point.line >= term.screen_lines() {
         return None;
     }
     Some((place(point.line, point.column.0)?, shape))
@@ -1221,22 +1224,51 @@ fn put(buffer: &mut Buffer, line: Rect, column: u16, text: &str, style: Style) -
         return line.width.min(column);
     }
     let room = usize::from(line.width - column);
-    let (end, _) = buffer.set_stringn(line.x + column, line.y, text, room, style);
+    let start = line.x + column;
+    let (end, _) = buffer.set_stringn(start, line.y, text, room, style);
+    for x in start..end {
+        // What was here may have had a width of its own.
+        buffer[(x, line.y)].set_diff_option(CellDiffOption::None);
+    }
+    if start < end {
+        cut_wide(buffer, start, line.y);
+    }
     end - line.x
+}
+
+/// Blank a wide character that ends in this column, which something else took.
+/// ratatui would draw the character and leave out what is in this column.
+fn cut_wide(buffer: &mut Buffer, x: u16, y: u16) {
+    let before = x.checked_sub(1).filter(|before| *before >= buffer.area.x);
+    if let Some(cell) = before.and_then(|before| buffer.cell_mut((before, y)))
+        && cell.cell_width() > 1
+    {
+        cell.set_symbol(" ").set_diff_option(CellDiffOption::None);
+    }
 }
 
 /// Like `put`, with an ellipsis where the text is cut.
 fn put_cut(buffer: &mut Buffer, line: Rect, column: u16, text: &str, style: Style) -> u16 {
-    let end = put(buffer, line, column, text, style);
-    if column < line.width && usize::from(line.width - column) < text.width() {
-        put(buffer, line, line.width - 1, "…", style);
-        return line.width;
+    if column >= line.width || usize::from(line.width - column) >= text.width() {
+        return put(buffer, line, column, text, style);
     }
-    end
+    let shorter = Rect {
+        width: line.width - 1,
+        ..line
+    };
+    let end = put(buffer, shorter, column, text, style);
+    put(buffer, line, end, "…", style);
+    line.width
 }
 
 fn fill(buffer: &mut Buffer, area: Rect, style: Style) {
-    for position in area.intersection(buffer.area).positions() {
+    let area = area.intersection(buffer.area);
+    if !area.is_empty() {
+        for y in area.y..area.bottom() {
+            cut_wide(buffer, area.x, y);
+        }
+    }
+    for position in area.positions() {
         let cell = &mut buffer[position];
         cell.reset();
         cell.set_style(style);
@@ -1291,6 +1323,53 @@ mod tests {
         assert_eq!(visible_tabs(&widths, 3, 40), 1..4);
         assert_eq!(visible_tabs(&widths, 5, 5), 5..6);
         assert_eq!(visible_tabs(&[], 0, 5), 0..0);
+    }
+
+    /// What a terminal shows after the buffer is drawn on an empty screen.
+    fn shown(buffer: &Buffer) -> String {
+        let mut screen = vec![String::from(" "); usize::from(buffer.area.width)];
+        for (x, _, cell) in Buffer::empty(buffer.area).diff(buffer) {
+            screen[usize::from(x)] = cell.symbol().to_string();
+            if cell.cell_width() == 2 {
+                screen[usize::from(x) + 1].clear();
+            }
+        }
+        screen.concat()
+    }
+
+    #[test]
+    fn a_cut_text_ends_with_an_ellipsis() {
+        for (text, expected) in [
+            ("abcdef", "abcdef"),
+            ("abcdefg", "abcde…"),
+            ("中文字", "中文字"),
+            // The last character that fits would leave no room for it.
+            ("中文字体", "中文… "),
+            ("a中文字", "a中文…"),
+        ] {
+            let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 1));
+            let end = put_cut(&mut buffer, Rect::new(0, 0, 6, 1), 0, text, Style::new());
+            assert_eq!((shown(&buffer).as_str(), end), (expected, 6));
+        }
+    }
+
+    #[test]
+    fn what_covers_half_a_wide_character_shows() {
+        let line = Rect::new(0, 0, 8, 1);
+        for emoji in ["字", "👨\u{200d}💻"] {
+            let mut buffer = Buffer::empty(line);
+            put(&mut buffer, line, 0, "a中字字|", Style::new());
+            // Rex decides the width of some characters.
+            buffer[(3, 0)]
+                .set_symbol(emoji)
+                .set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::new(2).unwrap()));
+            let mut second_half = buffer.clone();
+            fill(&mut second_half, Rect::new(4, 0, 2, 1), Style::new());
+            put(&mut second_half, line, 4, "│", Style::new());
+            assert_eq!(shown(&second_half), "a中 │  |");
+            put(&mut buffer, line, 3, "xy", Style::new());
+            assert_eq!(shown(&buffer), "a中xy字|");
+        }
     }
 
     #[test]
