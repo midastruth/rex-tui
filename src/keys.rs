@@ -288,6 +288,89 @@ impl Action {
     }
 }
 
+/// A key that can follow the prefix, as the hints show it.
+#[derive(Debug, PartialEq)]
+pub struct Hint {
+    pub key: &'static str,
+    pub note: &'static str,
+}
+
+/// The keys that can follow the prefix, in the order of which-key.nvim: digits
+/// and letters, then symbols, then named keys. Of several keys for one action
+/// only the first is here. `popup` and `managed` say whether a popup has the
+/// focus, and whether an agent session has.
+pub fn hints(popup: bool, managed: bool) -> Vec<Hint> {
+    let mut hints: Vec<Hint> = Vec::new();
+    for binding in BINDINGS.iter().filter(|binding| binding.needs_prefix) {
+        let mut key = binding.key;
+        // Notes that don't fit in a column get a shorter one.
+        let note = match binding.action {
+            Focus(_) => {
+                key = "hjkl";
+                "Focus pane"
+            }
+            Resize(_) => {
+                key = "HJKL";
+                "Resize pane"
+            }
+            SelectWindow(_) => {
+                key = "0…9";
+                "Switch to window"
+            }
+            KillSession if managed => "Kill agent",
+            RenameSession if managed => "Rename agent",
+            Detach if popup => "Close popup",
+            Detach => "Detach client",
+            Split {
+                full: true,
+                horizontal,
+            } => {
+                if horizontal {
+                    "Split, full height"
+                } else {
+                    "Split, full width"
+                }
+            }
+            Split { horizontal, .. } => {
+                if horizontal {
+                    "Split horizontally"
+                } else {
+                    "Split vertically"
+                }
+            }
+            ReloadConfig => "Reload Rex config",
+            Action::Help => "Search all keys",
+            KillOtherPanes => "Kill other panes",
+            SwapPane { next: false } => "Swap with previous",
+            SwapPane { next: true } => "Swap with next",
+            ChooseServer => "Choose a server",
+            UndoClose => "Reopen last closed",
+            Action::CopyMode => "Copy mode",
+            CopyModePageUp => "Copy mode, page up",
+            Paste => "Paste last copy",
+            FileManager => "Open file manager",
+            Nvim => "Open nvim",
+            FindFiles => "Find files",
+            PiPopup => "Open Pi popup",
+            _ => binding.note,
+        };
+        if !hints.iter().any(|hint| hint.note == note) {
+            hints.push(Hint { key, note });
+        }
+    }
+    hints.sort_by_key(|hint| {
+        let first = hint.key.chars().next().unwrap_or(' ');
+        let named = hint.key.len() > 1 && parse(hint.key).0 != KeyCode::Char(first);
+        let kind = if named || hint.key == PREFIX {
+            2
+        } else {
+            u8::from(!first.is_ascii_alphanumeric())
+        };
+        (kind, first.to_ascii_lowercase(), first.is_ascii_uppercase())
+    });
+    hints
+}
+
 /// Copy-mode keys are matched in `pane.rs`; these lines are for the help popup.
 pub const COPY_MODE_HELP: &[(&str, &str)] = &[
     ("h j k l", "Move"),
@@ -527,6 +610,40 @@ mod tests {
                 binding.key
             );
         }
+    }
+
+    #[test]
+    fn hints_cover_every_action_after_the_prefix() {
+        let hints = hints(false, false);
+        let keys: Vec<&str> = hints.iter().map(|hint| hint.key).collect();
+        assert_eq!(keys[..6], ["0…9", "a", "c", "C", "d", "e"]);
+        assert_eq!(keys[keys.len() - 3..], ["C-Space", "PageUp", "Tab"]);
+        let mut actions = Vec::new();
+        for binding in BINDINGS.iter().filter(|binding| binding.needs_prefix) {
+            let family = matches!(binding.action, Focus(_) | Resize(_) | SelectWindow(_));
+            if !family && !actions.contains(&binding.action) {
+                actions.push(binding.action);
+                assert!(keys.contains(&binding.key), "{}", binding.key);
+            }
+        }
+        assert_eq!(hints.len(), actions.len() + 3);
+        for hint in &hints {
+            assert!(hint.note.len() <= 20, "{}", hint.note);
+        }
+    }
+
+    #[test]
+    fn hints_say_what_a_key_does_in_an_agent_popup() {
+        let note = |key| {
+            let hints = hints(true, true);
+            hints
+                .into_iter()
+                .find(|hint| hint.key == key)
+                .map(|hint| hint.note)
+        };
+        assert_eq!(note("X"), Some("Kill agent"));
+        assert_eq!(note("R"), Some("Rename agent"));
+        assert_eq!(note("d"), Some("Close popup"));
     }
 
     #[test]
