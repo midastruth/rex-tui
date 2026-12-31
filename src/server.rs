@@ -276,7 +276,9 @@ fn remote_command(ask_rex: bool, start: bool) -> String {
     let mut script = format!(r#"printf "%s\n" {ANSWER} "$HOME" "$(id -un)" "$(uname -n)"; "#);
     if ask_rex {
         let status = "rex server status --json";
-        script += r#"PATH="$PATH:$HOME/.local/bin"; "#;
+        // A command over ssh often gets a short PATH, on macOS above all, so add
+        // the places where Rex's installer and Homebrew put it.
+        script += r#"PATH="$PATH:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin"; "#;
         script += r#"command -v rex >/dev/null || { echo "rex is not installed there, or not on the PATH" >&2; exit 1; }; "#;
         script += &if start {
             format!(
@@ -499,6 +501,28 @@ mod tests {
         assert_eq!(answer.host, "build");
         assert_eq!(answer.socket.as_deref(), Some("/run/rex.sock"));
         assert!(Answer::parse("welcome!\n").is_none());
+    }
+
+    #[test]
+    fn finds_rex_with_a_short_path() {
+        let home = private_directory().unwrap();
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("rex"), "#!/bin/sh\necho \"PATH=$PATH\"\n").unwrap();
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(bin.join("rex"), executable).unwrap();
+        let run = std::process::Command::new("sh")
+            .args(["-c", &remote_command(true, false)])
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        let output = String::from_utf8(run.stdout).unwrap();
+        let path = output.lines().last().unwrap();
+        for directory in ["/.local/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
+            assert!(path.contains(directory), "{output}");
+        }
     }
 
     #[test]
