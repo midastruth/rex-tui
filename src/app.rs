@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
-use crate::agents::{self, AGENT_SESSION, Agents, LAUNCHABLE, SESSION_PREFIX, State};
+use crate::agents::{self, Agents, LAUNCHABLE, OLD_SHARED_SESSION, SESSION_PREFIX, State};
 use crate::keys::{self, Action, Direction};
 use crate::layout::{Border, PlacedLayer, SessionView, Window, centered, inner};
 use crate::overlay::{
@@ -244,6 +244,15 @@ impl App {
         self.connection.call("session.bootstrap", bootstrap).await?;
         self.refresh_sessions();
         self.open(session_id.to_string(), None);
+        let shown = session_id.to_string();
+        let home = self.link.home.clone();
+        self.background(|connection| async move {
+            let moved = sort_agents(&connection, &shown, &home).await?;
+            Ok((moved > 0).then(|| {
+                let agents = count(moved, "agent");
+                Message::Notice(format!("Moved {agents} into sessions by repository"))
+            }))
+        });
         Ok(())
     }
 
@@ -293,15 +302,10 @@ impl App {
         self.refresh_views_of(sessions);
     }
 
-    /// The agents' names are the labels of their windows, so keep that view.
-    fn refresh_agent_session(&self) {
-        let session = self
-            .sessions
-            .iter()
-            .find(|(_, label)| label == AGENT_SESSION);
-        if let Some((session_id, _)) = session {
-            self.refresh_views_of(vec![session_id.clone()]);
-        }
+    /// The agents' names are the labels of their windows, so keep those views.
+    fn refresh_agent_sessions(&self) {
+        let managed = self.sessions.iter().filter(|(_, l)| agents::is_managed(l));
+        self.refresh_views_of(managed.map(|(session_id, _)| session_id.clone()).collect());
     }
 
     fn refresh_views_of(&self, sessions: Vec<String>) {
@@ -459,12 +463,8 @@ impl App {
 
     /// A tab shows its directory, as in statusline.conf, unless it was renamed.
     pub fn window_name(&self, window: &Window) -> String {
-        let automatic = window
-            .label
-            .strip_prefix("Window ")
-            .is_some_and(|id| id.len() == 8 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        if !window.label.is_empty() && !automatic {
-            return window.label.clone();
+        if let Some(label) = window.given_label() {
+            return label.to_string();
         }
         let directory = window
             .focused_block_id
@@ -686,7 +686,7 @@ impl App {
                     }
                 }
                 self.sessions = sessions;
-                self.refresh_agent_session();
+                self.refresh_agent_sessions();
                 self.refresh_picker();
                 self.dirty = true;
             }
@@ -777,8 +777,8 @@ impl App {
                     .is_some_and(|view| revision > view.session.revision);
                 if stale {
                     self.refresh_view(session_id);
-                } else if self.label_of(session_id) == AGENT_SESSION {
-                    self.refresh_agent_session();
+                } else if agents::is_managed(self.label_of(session_id)) {
+                    self.refresh_views_of(vec![session_id.to_string()]);
                 }
             }
             Some("session_label_changed") => {
@@ -947,7 +947,7 @@ impl App {
         let shown = &view.session.active_window_id;
         let shown_is_open = |window: &Window| Some(&window.window_id) == shown.as_ref();
         if view.popup.is_some()
-            && session.label == AGENT_SESSION
+            && agents::is_managed(&session.label)
             && !session.windows.iter().any(shown_is_open)
         {
             // The popup was for this agent, not for the ones beside it.
@@ -1841,11 +1841,11 @@ impl App {
         let focused = view.session.focused_block().map(str::to_string);
         let window = view.session.active_window().cloned();
         let index = view.session.active_index();
-        // In the agents' session these would affect every agent, and other
-        // clients find it by its name.
+        // In a repository's agent session these would affect every agent, and the
+        // session is found by its name.
         let action = match action {
-            Action::KillSession if label == AGENT_SESSION => Action::KillWindow,
-            Action::RenameSession if label == AGENT_SESSION => Action::RenameWindow,
+            Action::KillSession if agents::is_managed(&label) => Action::KillWindow,
+            Action::RenameSession if agents::is_managed(&label) => Action::RenameWindow,
             action => action,
         };
         match action {
@@ -2244,8 +2244,8 @@ impl App {
             ConfirmAction::Agents { targets } => {
                 for (session_id, block_id) in targets {
                     // An agent may have started working since the question.
-                    if !self.agent_is_busy(&session_id, &block_id) {
-                        self.kill_agent(&session_id, &block_id);
+                    if !self.agent_is_busy(&block_id) {
+                        self.close_block(&session_id, &block_id);
                     }
                 }
             }
@@ -2264,22 +2264,16 @@ impl App {
         agents.any(|agent| agent.session_id == session_id && is_busy(agent.state))
     }
 
-    /// Whether killing this agent would stop one that works or waits.
-    fn agent_is_busy(&self, session_id: &str, block_id: &str) -> bool {
-        if self.label_of(session_id) != AGENT_SESSION {
-            return self.session_is_protected(session_id);
-        }
+    fn agent_is_busy(&self, block_id: &str) -> bool {
         let agent = self.agents.by_block.get(block_id);
         agent.is_some_and(|agent| is_busy(agent.state))
     }
 
-    /// Kill an agent that was started here, and leave the others alone.
-    fn kill_agent(&self, session_id: &str, block_id: &str) {
-        if self.label_of(session_id) == AGENT_SESSION {
-            self.close_block(session_id, block_id);
-        } else {
-            self.destroy_session(session_id);
-        }
+    /// Whether a session is for agents and has more than one window.
+    fn has_agents(&self, session_id: &str) -> bool {
+        let view = self.session_view(session_id);
+        agents::is_managed(self.label_of(session_id))
+            && view.is_some_and(|view| view.windows.len() > 1)
     }
 
     fn label_of(&self, session_id: &str) -> &str {
@@ -2303,30 +2297,17 @@ impl App {
         };
         self.overlay = None;
         let from = self.focused();
-        let shown: Vec<String> = self
-            .views
-            .iter()
-            .map(|view| view.session.session_id.clone())
-            .collect();
+        let home = self.link.home.clone();
         let messages = self.messages.clone();
         self.background(|connection| async move {
-            let directory = match from {
-                Some((session, block)) => working_directory(&connection, &session, &block).await,
+            let place = match &from {
+                Some((session, block)) => place_of(&connection, session, block, &home).await,
                 None => None,
             };
-            let session_id = start_agent(&connection, tool, directory).await?;
-            attach(
-                connection.clone(),
-                messages,
-                session_id.clone(),
-                Some(AGENT_POPUP),
-            )
-            .await;
-            let moved = gather_agents(&connection, &session_id, &shown).await?;
-            Ok((moved > 0).then(|| {
-                let agents = count(moved, "agent");
-                Message::Notice(format!("Moved {agents} into the {AGENT_SESSION} session"))
-            }))
+            let place = place.unwrap_or_else(|| Place::at(&home));
+            let session_id = start_agent(&connection, tool, &place, &home).await?;
+            attach(connection, messages, session_id, Some(AGENT_POPUP)).await;
+            Ok(None)
         });
     }
 
@@ -2393,22 +2374,27 @@ impl App {
             .into_iter()
             .map(|(block_id, agent)| {
                 let label = self.label_of(&agent.session_id);
-                let name = match label.strip_prefix(SESSION_PREFIX) {
-                    Some(name) => name.to_string(),
-                    None if label == AGENT_SESSION => self.agent_name(agent, block_id),
-                    None => agent.tool.clone(),
+                // The repository, if the session is for one, or else the directory.
+                let place = label.strip_prefix(SESSION_PREFIX);
+                let place = place.filter(|_| agents::numbered_name(label).is_none());
+                let place = place.filter(|_| label != PI_SESSION);
+                let place = place.unwrap_or_else(|| base_name(&agent.cwd));
+                let managed = agents::is_managed(label);
+                let name = match managed {
+                    true => self.agent_name(agent, block_id, label),
+                    false => agent.tool.clone(),
                 };
-                (block_id, agent, agents::is_managed(label), name)
+                (block_id, agent, managed, name, place)
             })
             .collect();
         let longest = agents.iter().map(|agent| agent.3.width()).max();
         let longest = longest.unwrap_or(0);
         agents
             .into_iter()
-            .map(|(block_id, agent, managed, name)| {
+            .map(|(block_id, agent, managed, name, place)| {
                 let gap = " ".repeat(longest - name.width() + 2);
                 PickerRow {
-                    text: format!("{name}{gap}{}", base_name(&agent.cwd)),
+                    text: format!("{name}{gap}{place}"),
                     detail: agents::humanize(agent.changed.elapsed().as_secs()),
                     state: Some(agent.state),
                     heading: self.short_path(&agent.cwd),
@@ -2416,21 +2402,27 @@ impl App {
                     window_id: None,
                     block_id: Some(block_id.clone()),
                     killable: managed,
-                    protected: self.agent_is_busy(&agent.session_id, block_id),
+                    protected: self.agent_is_busy(block_id),
                     server: None,
                 }
             })
             .collect()
     }
 
-    /// The label of the window that an agent in the agents' session has.
-    fn agent_name(&self, agent: &agents::Agent, block_id: &str) -> String {
+    /// The label of its window, or else what an earlier version named the session.
+    fn agent_name(&self, agent: &agents::Agent, block_id: &str, label: &str) -> String {
         let view = self.session_view(&agent.session_id);
         let window = view.and_then(|view| {
             let mut windows = view.windows.iter();
             windows.find(|window| window.blocks().any(|block| block.block_id == block_id))
         });
-        window.map_or(agent.tool.clone(), |window| self.window_name(window))
+        if let Some(name) = window.and_then(Window::given_label) {
+            return name.to_string();
+        }
+        let own = agents::numbered_name(label).or(label
+            .strip_prefix(SESSION_PREFIX)
+            .filter(|_| label == PI_SESSION));
+        own.unwrap_or(&agent.tool).to_string()
     }
 
     fn short_path(&self, path: &str) -> String {
@@ -2717,17 +2709,17 @@ impl App {
                     "session_id": row.session_id, "window_id": window_id, "undoable": true,
                 }),
             );
-        } else if picker.kind == PickerKind::Sessions
-            && self.label_of(&row.session_id) == AGENT_SESSION
-        {
+        } else if picker.kind == PickerKind::Sessions && self.has_agents(&row.session_id) {
             // One key would end them all.
-            let question = format!("kill-session {AGENT_SESSION} ({})? (y/n) ", row.detail);
+            let label = self.label_of(&row.session_id);
+            let question = format!("kill-session {label} ({})? (y/n) ", row.detail);
             let session_id = row.session_id;
             self.ask(&question, ConfirmAction::Session { session_id });
+        } else if picker.kind == PickerKind::Sessions {
+            self.destroy_session(&row.session_id);
         } else if row.killable {
-            match &row.block_id {
-                Some(block_id) => self.kill_agent(&row.session_id, block_id),
-                None => self.destroy_session(&row.session_id),
+            if let Some(block_id) = &row.block_id {
+                self.close_block(&row.session_id, block_id);
             }
         } else if let Some(block_id) = &row.block_id {
             // An agent in an ordinary pane gets Ctrl-C, not a closed pane.
@@ -2804,85 +2796,197 @@ async fn choose_session(
     }
 }
 
-/// Start an agent in a window of the agents' session. Returns that session.
+/// Where an agent works.
+struct Place {
+    directory: String,
+    /// The repository that holds the directory, or else the directory.
+    root: String,
+}
+
+impl Place {
+    fn at(directory: &str) -> Self {
+        Self {
+            directory: directory.to_string(),
+            root: directory.to_string(),
+        }
+    }
+}
+
+/// Where a terminal is. Rex looks for the repository, as it can be on another
+/// machine.
+async fn place_of(
+    connection: &Connection,
+    session_id: &str,
+    block_id: &str,
+    home: &str,
+) -> Option<Place> {
+    let directory = working_directory(connection, session_id, block_id).await?;
+    let mut place = Place::at(&directory);
+    let mut at = directory.trim_end_matches('/');
+    // A repository of dotfiles in the home directory doesn't hold the projects.
+    while !at.is_empty() && (at != home || at == directory) {
+        let args = json!({"path": format!("{at}/.git"), "limit": 1});
+        let reply = connection.terminal_call(session_id, block_id, "list_dir", args);
+        // In a worktree `.git` is a file.
+        let Ok(reply) = reply.await else {
+            break;
+        };
+        if matches!(reply["status"].as_str(), Some("ok" | "not_dir")) {
+            place.root = at.to_string();
+            break;
+        }
+        at = at.rsplit_once('/').map_or("", |(parent, _)| parent);
+    }
+    Some(place)
+}
+
+/// The label for a repository's agent session, and the session if there is one.
+async fn agent_session(
+    connection: &Connection,
+    root: &str,
+    home: &str,
+) -> Result<(String, Option<SessionView>)> {
+    let sessions = list_sessions(connection).await?;
+    let mut labels = agents::repository_labels(root);
+    let last = labels.pop().unwrap_or_default();
+    for label in labels {
+        let Some((session_id, _)) = sessions.iter().find(|(_, other)| *other == label) else {
+            return Ok((label, None));
+        };
+        let view = view_of(connection, session_id).await?;
+        let block = view.windows.iter().find_map(|w| w.focused_block_id.clone());
+        let place = match block {
+            Some(block) => place_of(connection, session_id, &block, home).await,
+            None => None,
+        };
+        // Another repository can have the same name.
+        if place.is_none_or(|place| place.root == root) {
+            return Ok((label, Some(view)));
+        }
+    }
+    let session = sessions.iter().find(|(_, other)| *other == last);
+    let view = match session {
+        Some((session_id, _)) => Some(view_of(connection, session_id).await?),
+        None => None,
+    };
+    Ok((last, view))
+}
+
+async fn view_of(connection: &Connection, session_id: &str) -> Result<SessionView> {
+    let view = connection.call("session.view", json!({"session_id": session_id}));
+    Ok(serde_json::from_value(view.await?)?)
+}
+
+fn window_labels(view: &SessionView) -> Vec<String> {
+    let windows = view.windows.iter();
+    windows.map(|window| window.label.clone()).collect()
+}
+
+/// Start an agent in a window of its repository's session. Returns that session.
 async fn start_agent(
     connection: &Connection,
     tool: &str,
-    directory: Option<String>,
+    place: &Place,
+    home: &str,
 ) -> Result<String> {
-    let sessions = list_sessions(connection).await?;
-    let mut names: Vec<String> = sessions
-        .iter()
-        .filter_map(|(_, label)| agents::numbered_name(label).map(String::from))
-        .collect();
-    let shared = sessions.iter().find(|(_, label)| label == AGENT_SESSION);
-    let layout = shell_layout(Some(vec![tool.to_string()]), directory);
-    let Some((session_id, _)) = shared else {
-        let window = json!({"window_label": agents::next_name(tool, &names), "layout": layout});
-        let request = json!({"label": AGENT_SESSION, "initial_windows": [window]});
-        let reply = connection.call("session.create", request).await?;
-        return Ok(reply["session_id"].as_str().unwrap_or_default().to_string());
-    };
-    names.extend(window_labels(connection, session_id).await?);
-    let request = json!({
-        "session_id": session_id, "window_label": agents::next_name(tool, &names),
-        "layout": layout,
-    });
-    connection.call("session.new_window", request).await?;
-    Ok(session_id.clone())
+    let layout = shell_layout(Some(vec![tool.to_string()]), Some(place.directory.clone()));
+    match agent_session(connection, &place.root, home).await? {
+        (_, Some(view)) => {
+            let name = agents::next_name(tool, &window_labels(&view));
+            let request = json!({
+                "session_id": view.session_id, "window_label": name, "layout": layout,
+            });
+            connection.call("session.new_window", request).await?;
+            Ok(view.session_id)
+        }
+        (label, None) => {
+            let window = json!({"window_label": agents::next_name(tool, &[]), "layout": layout});
+            let request = json!({"label": label, "initial_windows": [window]});
+            let reply = connection.call("session.create", request).await?;
+            Ok(reply["session_id"].as_str().unwrap_or_default().to_string())
+        }
+    }
 }
 
-async fn window_labels(connection: &Connection, session_id: &str) -> Result<Vec<String>> {
-    let view = connection.call("session.view", json!({"session_id": session_id}));
-    let view: SessionView = serde_json::from_value(view.await?)?;
-    Ok(view
-        .windows
-        .into_iter()
-        .map(|window| window.label)
-        .collect())
-}
-
-/// Earlier versions gave every agent a session. Move those that are not on
-/// screen, still running, into the agents' session. Returns how many moved.
-async fn gather_agents(connection: &Connection, into: &str, shown: &[String]) -> Result<usize> {
+/// Move the agents that other versions started into the sessions of their
+/// repositories, still running, except in the session on screen. Returns how
+/// many moved.
+async fn sort_agents(connection: &Connection, shown: &str, home: &str) -> Result<usize> {
     let mut moved = 0;
     for (session_id, label) in list_sessions(connection).await? {
-        let Some(name) = agents::numbered_name(&label) else {
-            continue;
-        };
-        if shown.contains(&session_id) {
+        let own_name = agents::numbered_name(&label);
+        if session_id == shown || own_name.is_none() && label != OLD_SHARED_SESSION {
             continue;
         }
-        let session = json!({"session_id": session_id});
-        // A session can end meanwhile, and one that can't move stays as it is.
-        let Ok(view) = connection.call("session.view", session.clone()).await else {
+        // A session can end meanwhile.
+        let Ok(view) = view_of(connection, &session_id).await else {
             continue;
         };
-        let view: SessionView = serde_json::from_value(view)?;
-        match view.windows.as_slice() {
-            [] => {}
-            [window] => {
-                let window_id = &window.window_id;
-                let request = json!({
-                    "session_id": session_id, "window_id": window_id, "to_session_id": into,
-                });
-                if connection
-                    .call("session.transfer_window", request)
-                    .await
-                    .is_err()
-                {
-                    continue;
-                }
-                moved += 1;
-                let request = json!({"session_id": into, "window_id": window_id, "label": name});
-                drop(connection.call("session.set_window_label", request).await);
-            }
+        if own_name.is_some() && view.windows.len() > 1 {
             // Someone made more of it than an agent's session.
-            _ => continue,
+            continue;
         }
-        drop(connection.call("session.destroy", session).await);
+        let mut left = view.windows.len();
+        for window in &view.windows {
+            let name = own_name.unwrap_or(&window.label);
+            let (Some(tool), Some(block)) = (agents::tool_of(name), &window.focused_block_id)
+            else {
+                continue;
+            };
+            let Some(place) = place_of(connection, &session_id, block, home).await else {
+                continue;
+            };
+            if move_agent(connection, &session_id, window, (name, tool), &place, home)
+                .await
+                .is_ok()
+            {
+                moved += 1;
+                left -= 1;
+            }
+        }
+        if left == 0 {
+            let session = json!({"session_id": session_id});
+            drop(connection.call("session.destroy", session).await);
+        }
     }
     Ok(moved)
+}
+
+async fn move_agent(
+    connection: &Connection,
+    from: &str,
+    window: &Window,
+    (name, tool): (&str, &str),
+    place: &Place,
+    home: &str,
+) -> Result<()> {
+    let (label, view) = agent_session(connection, &place.root, home).await?;
+    let is_new = view.is_none();
+    let (into, labels) = match view {
+        Some(view) => (view.session_id.clone(), window_labels(&view)),
+        None => {
+            let reply = connection.call("session.create", json!({"label": label}));
+            let session_id = reply.await?["session_id"].as_str().map(str::to_string);
+            (session_id.unwrap_or_default(), Vec::new())
+        }
+    };
+    let request = json!({
+        "session_id": from, "window_id": window.window_id, "to_session_id": into,
+    });
+    if let Err(error) = connection.call("session.transfer_window", request).await {
+        if is_new {
+            let session = json!({"session_id": into});
+            drop(connection.call("session.destroy", session).await);
+        }
+        return Err(error);
+    }
+    let name = match labels.iter().any(|label| label == name) {
+        true => agents::next_name(tool, &labels),
+        false => name.to_string(),
+    };
+    let request = json!({"session_id": into, "window_id": window.window_id, "label": name});
+    connection.call("session.set_window_label", request).await?;
+    Ok(())
 }
 
 async fn new_session(

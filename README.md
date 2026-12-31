@@ -86,13 +86,14 @@ rex-tui -S build
 
 ### Agent 会话
 
-`Alt-i` 启动的 agent 都放在同一个 `agents` 会话里,每个 agent 一个窗口,所以无论开着多少个,
-在其他 Rex 客户端里也只占一个会话。Rex for Mac 可以用 `Collapse Session` 把它折叠成一行。
+`Alt-i` 启动的 agent 跟随当前窗格所在的 repo:每个 repo 有一个 `agent-<repo 名>` 会话,同一个 repo 的 agent 是里面的窗口,
+名字是 `pi-1`、`claude-1` 这样。在 repo 的子目录里启动也一样。不在 git 仓库里时,用当前目录的名字。
 
-- `Alt-u` 仍然按 agent 列出和打开。浮层里用 `Alt-←→` 可以切换到旁边的 agent。
-- 在浮层里,`前缀 X` 和 `前缀 R` 只关闭或重命名当前 agent。在会话列表里对 `agents` 按 `Ctrl-x` 会先确认,再关闭全部。
-- 旧版本为每个 agent 建了一个会话。下次用 `Alt-i` 启动 agent 时,它们会自动移进来,程序不会中断。
-- 没有 agent 时,`agents` 会话会自动消失。
+- 不同位置的同名 repo 会带上上级目录,例如 `agent-other/web`。git worktree 算单独的 repo。
+- `Alt-u` 列出所有 agent 和它们的 repo,输入 repo 名可以筛选。浮层里用 `Alt-←→` 切换同一个 repo 的 agent。
+- 在浮层里,`前缀 X` 和 `前缀 R` 只关闭或重命名当前 agent。在会话列表里对有多个窗口的 agent 会话按 `Ctrl-x` 会先确认。
+- 旧版本为每个 agent 建了一个会话。rex-tui 启动时会把它们移到所属 repo 的会话里,程序不会中断。
+- 会话里最后一个 agent 退出后,会话自动消失。
 
 `hunk`、`nvim`、`fzf`、`bat`、`pi`、`xdg-open`、`wl-copy` 需要自行安装,缺少时只影响对应的键。
 
@@ -106,7 +107,7 @@ rex-tui -S build
 - `前缀 V` 选中文件后会打开它,tmux 配置里只是关闭浮层。
 - 状态栏多了放大窗格和隐藏窗口的提示。快捷键列表按用途分组,相同作用的键合并成一行。
 - Agent 选择器用主题颜色的圆点表示状态,不用 emoji;列表的选中行是灰底,这样能看清状态的颜色。
-- `Alt-i` 启动的 agent 共用一个会话,tmux-argos 是每个 agent 一个会话。
+- 同一个 repo 的 agent 共用一个会话,tmux-argos 是每个 agent 一个会话。
 - 多了 `前缀 U`(恢复刚刚关闭的窗格或窗口)和 `前缀 S`(选择主机)。
 - 连接其他机器时,`前缀 o` 不可用,因为本机的文件管理器看不到那边的目录。
 - 窗口没有改过名时,标签显示当前目录。

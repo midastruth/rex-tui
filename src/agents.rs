@@ -7,12 +7,11 @@ use std::time::Instant;
 use serde_json::Value;
 
 pub const LAUNCHABLE: &[&str] = &["pi", "codex", "claude"];
-/// The session that holds every agent started here, one window for each, so that
-/// they take a single place in the session lists of all Rex clients.
-pub const AGENT_SESSION: &str = "agents";
-/// The prefix of sessions with a single agent: Pi's own, and those that earlier
-/// versions started.
+/// Sessions with this prefix are managed: they open in a popup. Each repository
+/// has one, such as `agent-rex-tui`, with a window for each of its agents.
 pub const SESSION_PREFIX: &str = "agent-";
+/// A preview of this version put the agents of all repositories in this session.
+pub const OLD_SHARED_SESSION: &str = "agents";
 const WORKING_FRAMES: &[&str] = &["🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -175,15 +174,33 @@ fn known_tool(name: Option<&str>) -> Option<&'static str> {
 
 /// Whether a session with this label is for agents, which open in a popup.
 pub fn is_managed(label: &str) -> bool {
-    label == AGENT_SESSION || label.starts_with(SESSION_PREFIX)
+    label.starts_with(SESSION_PREFIX)
+}
+
+/// The tool in an agent's name, such as `pi` in `pi-1`.
+pub fn tool_of(name: &str) -> Option<&str> {
+    let (tool, number) = name.split_once('-')?;
+    let is_number = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+    (LAUNCHABLE.contains(&tool) && is_number).then_some(tool)
 }
 
 /// The agent's name, such as `pi-1`, if an earlier version gave it a session.
 pub fn numbered_name(label: &str) -> Option<&str> {
     let name = label.strip_prefix(SESSION_PREFIX)?;
-    let (tool, number) = name.split_once('-')?;
-    let is_number = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
-    (LAUNCHABLE.contains(&tool) && is_number).then_some(name)
+    tool_of(name).map(|_| name)
+}
+
+/// Labels for the session of the repository at `root`, the best one first. A
+/// longer one tells repositories with the same name apart.
+pub fn repository_labels(root: &str) -> Vec<String> {
+    let parts: Vec<&str> = root.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        return vec![format!("{SESSION_PREFIX}/")];
+    }
+    (0..parts.len())
+        .rev()
+        .map(|start| format!("{SESSION_PREFIX}{}", parts[start..].join("/")))
+        .collect()
 }
 
 /// The name for a new agent: the lowest number no other has.
@@ -252,6 +269,13 @@ mod tests {
     fn names_reuse_the_lowest_free_number() {
         let names = ["pi-1", "pi-3", "codex-2"].map(String::from);
         assert_eq!(next_name("pi", &names), "pi-2");
+    }
+
+    #[test]
+    fn repositories_with_the_same_name_get_different_labels() {
+        let labels = repository_labels("/home/me/web");
+        assert_eq!(labels, ["agent-web", "agent-me/web", "agent-home/me/web"]);
+        assert_eq!(repository_labels("/"), ["agent-/"]);
     }
 
     #[test]

@@ -92,6 +92,15 @@ impl SessionView {
 }
 
 impl Window {
+    /// The label, unless Rex made it from the window's ID.
+    pub fn given_label(&self) -> Option<&str> {
+        let automatic = self
+            .label
+            .strip_prefix("Window ")
+            .is_some_and(|id| id.len() == 8 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        (!self.label.is_empty() && !automatic).then_some(&self.label)
+    }
+
     pub fn blocks(&self) -> impl Iterator<Item = &Block> {
         self.layers.iter().flat_map(|layer| &layer.blocks)
     }
