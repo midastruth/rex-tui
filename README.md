@@ -74,7 +74,7 @@ rex-tui -S build
 | `前缀 S` | 选择或添加 Rex 主机 |
 | `前缀 [` | 复制模式(vi 键位,`v` 选择,`y` 复制) |
 | `前缀 g` / `v` / `V` / `a` | hunk diff / nvim / fzf 找文件 / Pi 弹窗 |
-| `Alt-u` / `Alt-i`(或 `前缀 u` / `前缀 y`) | Agent 选择器 / 启动 agent |
+| `Alt-u` / `Alt-i`(或 `前缀 u` / `前缀 i`) | Agent 选择器 / 启动 agent |
 | `Ctrl-Alt-d` | 退出客户端,或关闭弹窗 |
 
 放大窗格时,状态栏的会话名后面会出现 `Z`。
@@ -105,7 +105,7 @@ rex-tui -S build
 ## 与 tmux 配置的不同
 
 - `前缀 q` 重新加载的是 Rex 的配置。rex-tui 的键位写在 `src/keys.rs`,改完需要重新编译。
-- Agent 选择器和启动 agent 的免前缀键是 `Alt-u` 和 `Alt-i`,不是 tmux 配置里的 `Ctrl-Alt-u` 和 `Ctrl-Alt-y`。
+- Agent 选择器和启动 agent 的免前缀键是 `Alt-u` 和 `Alt-i`,不是 tmux 配置里的 `Ctrl-Alt-u` 和 `Ctrl-Alt-y`。启动 agent 的前缀键也从 `y` 改成了 `i`。
 - `前缀 V` 选中文件后会打开它,tmux 配置里只是关闭浮层。
 - 状态栏多了放大窗格和隐藏窗口的提示。快捷键列表按用途分组,相同作用的键合并成一行。
 - Agent 选择器用主题颜色的圆点表示状态,不用 emoji;列表的选中行是灰底,这样能看清状态的颜色。

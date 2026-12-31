@@ -200,8 +200,8 @@ def scenario(t: Harness) -> None:
 
     for directory in ("project/.git", "project/src", "other/project/.git"):
         (t.home / directory).mkdir(parents=True)
-    t.prefix("y")
-    t.expect("prefix y shows the launch menu", r"┌ Launch agent ┐")
+    t.prefix("i")
+    t.expect("prefix i shows the launch menu", r"┌ Launch agent ┐")
     t.close("escape closes it")
     t.keys("M-i")
     t.expect("M-i shows it too", r"┌ Launch agent ┐")
