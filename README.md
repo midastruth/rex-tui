@@ -65,7 +65,7 @@ rex-tui -S build
 | `前缀 S` | 选择或添加 Rex 主机 |
 | `前缀 [` | 复制模式(vi 键位,`v` 选择,`y` 复制) |
 | `前缀 g` / `v` / `V` / `a` | hunk diff / nvim / fzf 找文件 / Pi 弹窗 |
-| `Ctrl-Alt-u` / `Ctrl-Alt-y` | Agent 选择器 / 启动 agent |
+| `Alt-u` / `Alt-i`(或 `前缀 u` / `前缀 y`) | Agent 选择器 / 启动 agent |
 | `Ctrl-Alt-d` | 退出客户端,或关闭弹窗 |
 
 鼠标可以切换窗格和窗口、拖动边框、滚动、选中复制。状态栏左侧点会话名打开会话列表,点用户名打开主机列表,
@@ -76,6 +76,7 @@ rex-tui -S build
 ## 与 tmux 配置的不同
 
 - `前缀 q` 重新加载的是 Rex 的配置。rex-tui 的键位写在 `src/keys.rs`,改完需要重新编译。
+- Agent 选择器和启动 agent 的免前缀键是 `Alt-u` 和 `Alt-i`,不是 tmux 配置里的 `Ctrl-Alt-u` 和 `Ctrl-Alt-y`。
 - 多了 `前缀 U`(恢复刚刚关闭的窗格或窗口)和 `前缀 S`(选择主机)。
 - 连接其他机器时,`前缀 o` 不可用,因为本机的文件管理器看不到那边的目录。
 - 窗口没有改过名时,标签显示当前目录。
