@@ -13,6 +13,7 @@ use alacritty_terminal::vi_mode::ViMotion;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::task::JoinHandle;
 
+use crate::graphics::{Graphics, Part};
 use crate::keys;
 use crate::margins::Emulator;
 use crate::proto::StreamItem;
@@ -45,6 +46,9 @@ enum Sync {
     },
 }
 
+/// The size last asked for, and the size of a cell that went with it.
+type RequestedSize = ((u16, u16), Option<(u16, u16)>);
+
 pub struct Pane {
     pub session_id: String,
     pub term: Term<VoidListener>,
@@ -52,7 +56,7 @@ pub struct Pane {
     /// Distinguishes this pane's stream from an earlier one for the same block.
     pub generation: u64,
     pub stream: JoinHandle<()>,
-    pub requested_size: Option<(u16, u16)>,
+    pub requested_size: Option<RequestedSize>,
     pub title: String,
     sync: Sync,
     requests: u64,
@@ -118,7 +122,12 @@ impl Pane {
                 self.emulator.advance(&mut self.term, &bytes);
                 self.recover_primary(now);
             }
-            StreamItem::Resize { columns, rows } => {
+            StreamItem::Resize {
+                columns,
+                rows,
+                cell,
+            } => {
+                self.emulator.graphics.cell = cell;
                 if self.size() != (columns, rows) {
                     self.term.resize(TermSize::new(columns, rows));
                     self.emulator.resized();
@@ -228,10 +237,38 @@ impl Pane {
 
     fn install(&mut self, content: &str) {
         let (columns, rows) = self.size();
-        self.term = new_term(columns, rows);
-        self.emulator = Emulator::default();
-        self.emulator.advance(&mut self.term, content.as_bytes());
+        let old = std::mem::replace(&mut self.term, new_term(columns, rows));
+        self.emulator.restart(&mut self.term, content);
         self.primary_unknown = self.term.mode().contains(TermMode::ALT_SCREEN);
+        self.keep_images(&old);
+    }
+
+    /// A snapshot has no images. The ones that were there go back to where they
+    /// were, counted from the cursor.
+    fn keep_images(&mut self, old: &Term<VoidListener>) {
+        let screen = |term: &Term<VoidListener>| term.mode().contains(TermMode::ALT_SCREEN);
+        if self.emulator.graphics.keys().next().is_none() || screen(old) != screen(&self.term) {
+            return;
+        }
+        let shift = self.term.grid().cursor.point.line - old.grid().cursor.point.line;
+        let columns = self.term.columns().min(old.columns());
+        let mut line = old.topmost_line().max(self.term.topmost_line() - shift);
+        while line
+            <= old
+                .bottommost_line()
+                .min(self.term.bottommost_line() - shift)
+        {
+            for column in (0..columns).map(Column) {
+                if let Some(part) = Part::of(&old.grid()[line][column]) {
+                    part.mark(&mut self.term.grid_mut()[line + shift][column]);
+                }
+            }
+            line += 1;
+        }
+    }
+
+    pub fn graphics(&self) -> &Graphics {
+        &self.emulator.graphics
     }
 
     /// When the app should next call `poll_sync` or `end_overdue_update`.
@@ -529,6 +566,7 @@ mod tests {
         pane.feed(StreamItem::Resize {
             columns: 20,
             rows: 4,
+            cell: None,
         });
         let later = Instant::now() + Duration::from_secs(1);
         assert_eq!(pane.poll_sync(later), Some(1));
@@ -547,11 +585,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn images_stay_where_they_were_when_a_snapshot_replaces_the_screen() {
+        let mut pane = Pane::new("s".into(), 1, tokio::spawn(async {}));
+        pane.feed(StreamItem::Resize {
+            columns: 20,
+            rows: 4,
+            cell: Some((10, 20)),
+        });
+        let image = b"one\r\ntwo\r\n\x1b_Ga=T,f=24,s=1,v=1,c=2,r=1;AAAA\x1b\\";
+        pane.feed(StreamItem::Output(image.to_vec()));
+        pane.install("zero\r\none\r\ntwo\r\n  ");
+        let part = |line| Part::of(&pane.term.grid()[Line(line)][Column(1)]);
+        assert_eq!(part(2), None);
+        let part = part(3).expect("the image is gone");
+        assert_eq!((part.row, part.column), (0, 1));
+        assert!(pane.graphics().has(part.key));
+    }
+
+    #[tokio::test]
     async fn copy_mode_selects_searches_and_copies() {
         let mut pane = Pane::new("s".into(), 1, tokio::spawn(async {}));
         pane.feed(StreamItem::Resize {
             columns: 20,
             rows: 4,
+            cell: None,
         });
         pane.feed(StreamItem::Output(b"one two\r\nthree a.b\r\n$ ".to_vec()));
         pane.enter_copy_mode();
