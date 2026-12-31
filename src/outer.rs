@@ -4,9 +4,11 @@
 use std::io::{self, Write};
 
 use alacritty_terminal::term::cell::Flags;
-use crossterm::cursor::MoveTo;
+use alacritty_terminal::vte::ansi::CursorShape;
+use crossterm::cursor::{Hide, MoveTo, SetCursorStyle, Show};
 use crossterm::queue;
 use crossterm::style::Print;
+use crossterm::terminal::EndSynchronizedUpdate;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
 use ratatui::buffer::{Cell, CellDiffOption, CellWidth};
 use ratatui::layout::{Position, Size};
@@ -95,15 +97,87 @@ fn sgr(cell: &Cell) -> String {
     codes
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct Cursor {
+    position: Position,
+    is_visible: bool,
+    shape: CursorShape,
+}
+
+/// Collects a frame, and writes it all at once. Kitty leaves out the text that
+/// an input method is composing if it draws between the start and the end of a
+/// synchronized update, so there must be no time between them.
 pub struct Outer<W: Write> {
-    inner: CrosstermBackend<W>,
+    writer: W,
+    frame: Vec<u8>,
+    cursor: Cursor,
+    /// The cursor as the terminal has it, once that is known.
+    written: Option<Cursor>,
 }
 
 impl<W: Write> Outer<W> {
     pub fn new(writer: W) -> Self {
         Self {
-            inner: CrosstermBackend::new(writer),
+            writer,
+            frame: Vec::new(),
+            cursor: Cursor {
+                position: Position::ORIGIN,
+                is_visible: false,
+                shape: CursorShape::Block,
+            },
+            written: None,
         }
+    }
+
+    /// For what goes with the frame besides text. It must not move the cursor.
+    pub fn frame(&mut self) -> &mut impl Write {
+        &mut self.frame
+    }
+
+    /// Where the cursor goes after the frame. `CursorShape::Hidden` hides it.
+    pub fn set_cursor(&mut self, position: Position, shape: CursorShape) {
+        self.cursor.position = position;
+        self.cursor.is_visible = shape != CursorShape::Hidden;
+        if self.cursor.is_visible {
+            self.cursor.shape = shape;
+        }
+    }
+
+    /// Write the frame, or nothing if the terminal shows it already.
+    pub fn finish(&mut self) -> io::Result<()> {
+        let mut frame = std::mem::take(&mut self.frame);
+        let draws = !frame.is_empty();
+        let (cursor, written) = (self.cursor, self.written);
+        if !draws && written == Some(cursor) {
+            return Ok(());
+        }
+        if draws || written.map(|cursor| cursor.position) != Some(cursor.position) {
+            queue!(frame, MoveTo(cursor.position.x, cursor.position.y))?;
+        }
+        if written.map(|cursor| cursor.shape) != Some(cursor.shape) {
+            let shape = match cursor.shape {
+                CursorShape::Underline => SetCursorStyle::SteadyUnderScore,
+                CursorShape::Beam => SetCursorStyle::SteadyBar,
+                _ => SetCursorStyle::DefaultUserShape,
+            };
+            queue!(frame, shape)?;
+        }
+        if written.map(|cursor| cursor.is_visible) != Some(cursor.is_visible) {
+            if cursor.is_visible {
+                queue!(frame, Show)?;
+            } else {
+                queue!(frame, Hide)?;
+            }
+        }
+        if draws {
+            // This keeps a half-drawn frame off the screen.
+            frame.splice(0..0, *b"\x1b[?2026h");
+            queue!(frame, EndSynchronizedUpdate)?;
+        }
+        self.writer.write_all(&frame)?;
+        self.writer.flush()?;
+        self.written = Some(cursor);
+        Ok(())
     }
 }
 
@@ -114,7 +188,11 @@ impl<W: Write> Backend for Outer<W> {
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
-        let writer = &mut self.inner;
+        let mut content = content.peekable();
+        if content.peek().is_none() {
+            return Ok(());
+        }
+        let writer = &mut self.frame;
         let mut next = None;
         let mut style = None;
         let mut covered = None;
@@ -151,39 +229,43 @@ impl<W: Write> Backend for Outer<W> {
     }
 
     fn hide_cursor(&mut self) -> io::Result<()> {
-        self.inner.hide_cursor()
+        self.cursor.is_visible = false;
+        Ok(())
     }
 
     fn show_cursor(&mut self) -> io::Result<()> {
-        self.inner.show_cursor()
+        self.cursor.is_visible = true;
+        Ok(())
     }
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {
-        self.inner.get_cursor_position()
+        Ok(self.cursor.position)
     }
 
     fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
-        self.inner.set_cursor_position(position)
+        self.cursor.position = position.into();
+        Ok(())
     }
 
     fn clear(&mut self) -> io::Result<()> {
-        self.inner.clear()
+        self.clear_region(ClearType::All)
     }
 
     fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
-        self.inner.clear_region(clear_type)
+        CrosstermBackend::new(&mut self.frame).clear_region(clear_type)
     }
 
     fn size(&self) -> io::Result<Size> {
-        self.inner.size()
+        CrosstermBackend::new(io::sink()).size()
     }
 
     fn window_size(&mut self) -> io::Result<WindowSize> {
-        self.inner.window_size()
+        CrosstermBackend::new(io::sink()).window_size()
     }
 
+    /// ratatui calls this before images are added; `finish` writes the frame.
     fn flush(&mut self) -> io::Result<()> {
-        Backend::flush(&mut self.inner)
+        Ok(())
     }
 }
 
@@ -195,13 +277,62 @@ mod tests {
 
     use super::*;
 
+    fn difference(before: &Buffer, after: &Buffer) -> String {
+        let mut outer = Outer::new(io::sink());
+        outer.draw(before.diff(after).into_iter()).unwrap();
+        String::from_utf8(outer.frame).unwrap()
+    }
+
     fn written(buffer: &Buffer) -> String {
-        let mut bytes = Vec::new();
-        let empty = Buffer::empty(buffer.area);
-        Outer::new(&mut bytes)
-            .draw(empty.diff(buffer).into_iter())
-            .unwrap();
-        String::from_utf8(bytes).unwrap()
+        difference(&Buffer::empty(buffer.area), buffer)
+    }
+
+    /// Keeps what arrives in one call apart.
+    #[derive(Default)]
+    struct Writes(Vec<String>);
+
+    impl Write for Writes {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.push(String::from_utf8(bytes.to_vec()).unwrap());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_frame_is_one_write_and_an_unchanged_one_is_none() {
+        let mut outer = Outer::new(Writes::default());
+        let mut frame = |text: &str, x, shape| {
+            let mut buffer = Buffer::empty(Rect::new(0, 0, 5, 1));
+            buffer.set_string(0, 0, text, Style::new());
+            let changes = Buffer::empty(buffer.area);
+            outer.draw(changes.diff(&buffer).into_iter()).unwrap();
+            outer.hide_cursor().unwrap();
+            outer.flush().unwrap();
+            outer.set_cursor(Position::new(x, 0), shape);
+            outer.finish().unwrap();
+            std::mem::take(&mut outer.writer.0)
+        };
+        let (block, beam, hidden) = (CursorShape::Block, CursorShape::Beam, CursorShape::Hidden);
+        let start = "\x1b[?2026h\x1b[1;1H\x1b[0m";
+        let end = "\x1b[?2026l";
+        assert_eq!(
+            frame("a", 1, block),
+            [format!("{start}a\x1b[0m\x1b[1;2H\x1b[0 q\x1b[?25h{end}")]
+        );
+        assert!(frame("", 1, block).is_empty());
+        assert_eq!(
+            frame("b", 1, block),
+            [format!("{start}b\x1b[0m\x1b[1;2H{end}")]
+        );
+        // Nothing is drawn, so there is no half-drawn frame to hide.
+        assert_eq!(frame("", 2, beam), ["\x1b[1;3H\x1b[6 q"]);
+        assert_eq!(frame("", 2, hidden), ["\x1b[?25l"]);
+        assert!(frame("", 2, hidden).is_empty());
+        assert_eq!(frame("", 3, beam), ["\x1b[1;4H\x1b[?25h"]);
     }
 
     #[test]
@@ -230,12 +361,8 @@ mod tests {
             before.set_string(0, 0, "hello", Style::new());
             let mut after = before.clone();
             after.set_string(0, 0, format!("{emoji}|"), Style::new());
-            let mut bytes = Vec::new();
-            Outer::new(&mut bytes)
-                .draw(before.diff(&after).into_iter())
-                .unwrap();
             assert_eq!(
-                String::from_utf8(bytes).unwrap(),
+                difference(&before, &after),
                 format!("\x1b[1;1H\x1b[0m  \x1b[1;1H{emoji}\x1b[1;3H|\x1b[0m")
             );
         }

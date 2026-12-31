@@ -45,6 +45,8 @@ const SHELL: &str = "com.superlogical.terminal.shell";
 
 /// Agent popups use tmux-argos' default size.
 const AGENT_POPUP: (u16, u16) = (90, 90);
+/// How long finished work still shows as new when its pane is uncovered.
+const NOTICE_TIME: Duration = Duration::from_secs(3);
 const PI_POPUP: (u16, u16) = (68, 95);
 const PI_SESSION: &str = "agent-pi-alyn";
 /// Where Pi starts, from the home directory. $REX_TUI_PI_DIR overrides it.
@@ -183,6 +185,10 @@ pub struct App {
     copied: String,
     outer_focused: bool,
     reported_focus: Option<(String, String)>,
+    /// Whether another application has the keyboard, and the number of views.
+    covering: (bool, usize),
+    /// Blocks that something covered until just now, and when to forget that.
+    uncovered: Option<(Instant, HashSet<String>)>,
     outer_title: String,
     next_generation: u64,
     next_poll: Instant,
@@ -233,6 +239,8 @@ impl App {
             copied: String::new(),
             outer_focused: true,
             reported_focus: None,
+            covering: (false, 0),
+            uncovered: None,
             outer_title: String::new(),
             next_generation: 0,
             next_poll: now,
@@ -468,6 +476,42 @@ impl App {
             .any(|layer| layer.panes.iter().any(|(block, _)| block == block_id))
     }
 
+    /// Whether the person is looking at a block, as far as this client can know:
+    /// not from another application, nor below a popup or a list.
+    fn is_watched(&self, block_id: &str) -> bool {
+        let just_uncovered = self.uncovered.as_ref();
+        self.outer_focused
+            && self.overlay.is_none()
+            && !just_uncovered.is_some_and(|(_, blocks)| blocks.contains(block_id))
+            && self.top_blocks().any(|block| block == block_id)
+    }
+
+    fn top_blocks(&self) -> impl Iterator<Item = &str> {
+        let layers = self.top().into_iter().flat_map(|view| &view.placed);
+        layers.flat_map(|layer| layer.panes.iter().map(|(block, _)| block.as_str()))
+    }
+
+    /// Finished work counts as seen once its pane is watched. When it was only
+    /// covered, there was no time yet to notice it, so then wait a bit.
+    fn update_seen(&mut self, now: Instant) {
+        let covering = (!self.outer_focused, self.views.len());
+        let was = std::mem::replace(&mut self.covering, covering);
+        if self.outer_focused && (was.0 || was.1 > covering.1) {
+            let blocks = self.top_blocks().map(str::to_string).collect();
+            self.uncovered = Some((now + NOTICE_TIME, blocks));
+        } else if self.uncovered.as_ref().is_some_and(|(end, _)| *end <= now) {
+            self.uncovered = None;
+        }
+        let watched: Vec<String> = self
+            .top_blocks()
+            .filter(|block| self.is_watched(block))
+            .map(str::to_string)
+            .collect();
+        for block_id in watched {
+            self.dirty |= self.agents.mark_seen(&block_id);
+        }
+    }
+
     /// A tab shows its directory, as in statusline.conf, unless it was renamed.
     pub fn window_name(&self, window: &Window) -> String {
         if let Some(label) = window.given_label() {
@@ -534,7 +578,6 @@ impl App {
                 .collect();
             for (block_id, area) in visible {
                 self.show_pane(&session_id, &block_id, area);
-                self.agents.mark_seen(&block_id);
             }
             if let Some(active) = &self.views[index].session.active_window_id {
                 self.bells.remove(active);
@@ -725,7 +768,7 @@ impl App {
                 process,
                 status,
             } => {
-                let visible = self.is_visible(&block_id);
+                let visible = self.is_watched(&block_id);
                 let foreground = process["foreground"]["cwd"].as_str();
                 if let Some(directory) = foreground.or(process["child"]["cwd"].as_str())
                     && self.directories.get(&block_id).map(String::as_str) != Some(directory)
@@ -799,7 +842,7 @@ impl App {
                 // A block that moved to another session closes in the old one.
                 let agent = self.agents.by_block.get(block_id);
                 if agent.is_none_or(|agent| agent.session_id == session_id) {
-                    self.agents.by_block.remove(block_id);
+                    self.agents.remove(block_id);
                     self.directories.remove(block_id);
                 }
                 if agents::is_managed(self.label_of(session_id))
@@ -1070,7 +1113,7 @@ impl App {
         self.panes.clear();
         self.sessions.clear();
         self.session_views.clear();
-        self.agents = Agents::default();
+        self.agents.clear();
         self.directories.clear();
         self.bells.clear();
         self.reported_focus = None;
@@ -1114,6 +1157,9 @@ impl App {
         if let Some(due) = self.hints_due {
             deadline = deadline.min(due);
         }
+        if let Some((end, _)) = &self.uncovered {
+            deadline = deadline.min(*end);
+        }
         self.panes
             .values()
             .filter_map(Pane::next_deadline)
@@ -1122,6 +1168,7 @@ impl App {
 
     pub fn tick(&mut self) {
         let now = Instant::now();
+        self.update_seen(now);
         if self
             .message
             .as_ref()
@@ -1243,6 +1290,7 @@ impl App {
         let Some((session_id, block_id)) = self.focused() else {
             return;
         };
+        self.uncovered = None;
         self.leave_copy_mode(&block_id);
         self.block_event(&session_id, &block_id, "paste", json!({"text": text}));
     }
@@ -1322,6 +1370,7 @@ impl App {
         let Some(key) = keys::to_rex(event) else {
             return;
         };
+        self.uncovered = None;
         let own = self.connection.client_id.clone();
         let Some(view) = self.views.last_mut() else {
             return;

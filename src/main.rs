@@ -18,9 +18,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::vte::ansi::CursorShape;
 use anyhow::{Context, Result, bail};
-use crossterm::cursor::{MoveTo, SetCursorStyle};
+use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableFocusChange, EnableMouseCapture, EventStream, KeyboardEnhancementFlags,
@@ -220,7 +219,6 @@ async fn event_loop(
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut last_frame = Instant::now() - FRAME_INTERVAL;
-    let mut cursor_shape = CursorShape::Block;
     loop {
         if let Some(farewell) = app.exit.take() {
             return Ok(End::Exit(farewell));
@@ -231,7 +229,7 @@ async fn event_loop(
         if app.dirty && last_frame.elapsed() >= FRAME_INTERVAL {
             app.dirty = false;
             last_frame = Instant::now();
-            draw(app, terminal, uploads, &mut cursor_shape)?;
+            draw(app, terminal, uploads)?;
         }
         let mut deadline = app.next_deadline();
         if app.dirty {
@@ -257,59 +255,41 @@ fn draw(
     app: &mut App,
     terminal: &mut Terminal<Outer<std::io::Stdout>>,
     uploads: &mut Uploads,
-    cursor_shape: &mut CursorShape,
 ) -> Result<()> {
     let mut drawn = None;
-    // A synchronized update keeps a half-drawn frame off the screen.
-    execute!(stdout(), terminal::BeginSynchronizedUpdate)?;
-    terminal.draw(|frame| {
-        let result = ui::draw(app, frame.buffer_mut());
-        if let Some((position, shape)) = result.cursor
-            && shape != CursorShape::Hidden
-        {
-            frame.set_cursor_position(position);
-        }
-        drawn = Some(result);
-    })?;
+    terminal.draw(|frame| drawn = Some(ui::draw(app, frame.buffer_mut())))?;
+    let outer = terminal.backend_mut();
     if let Some(drawn) = drawn {
-        show_images(app, uploads, &drawn.images)?;
+        show_images(app, uploads, &drawn.images, outer.frame())?;
         app.hits = drawn.hits;
-        if let Some((position, CursorShape::Hidden)) = drawn.cursor {
+        if let Some((position, shape)) = drawn.cursor {
             // Input methods open their window at the cursor, also when a program
             // hides it and draws its own.
-            execute!(stdout(), MoveTo(position.x, position.y))?;
-        } else if let Some((_, shape)) = drawn.cursor
-            && shape != *cursor_shape
-        {
-            *cursor_shape = shape;
-            execute!(
-                stdout(),
-                match shape {
-                    CursorShape::Underline => SetCursorStyle::SteadyUnderScore,
-                    CursorShape::Beam => SetCursorStyle::SteadyBar,
-                    _ => SetCursorStyle::DefaultUserShape,
-                }
-            )?;
+            outer.set_cursor(position, shape);
         }
     }
-    execute!(stdout(), terminal::EndSynchronizedUpdate)?;
+    outer.finish()?;
     Ok(())
 }
 
 /// Give the outer terminal the pictures that the frame refers to, and take away
 /// the ones that no pane has any more.
-fn show_images(app: &App, uploads: &mut Uploads, shown: &BTreeSet<(String, u32)>) -> Result<()> {
+fn show_images(
+    app: &App,
+    uploads: &mut Uploads,
+    shown: &BTreeSet<(String, u32)>,
+    out: &mut impl Write,
+) -> Result<()> {
     if shown.is_empty() && uploads.is_empty() {
         return Ok(());
     }
-    let mut out = stdout().lock();
     for (block, key) in shown {
         if let Some(pane) = app.panes.get(block) {
-            uploads.show(&mut out, pane.graphics(), *key)?;
+            uploads.show(out, pane.graphics(), *key)?;
         }
     }
     let alive = app.panes.values().flat_map(|pane| pane.graphics().keys());
-    uploads.keep(&mut out, &alive.collect())?;
+    uploads.keep(out, &alive.collect())?;
     Ok(())
 }
 

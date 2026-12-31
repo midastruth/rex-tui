@@ -25,6 +25,7 @@ report idle; echo ready
 while read -r line; do
   case "$line" in
     work) report working; sleep 1; report idle ;;
+    finish) report working; sleep 1; report done ;;
     block) report blocked ;;
   esac
 done
@@ -392,8 +393,43 @@ def scenario(t: Harness) -> None:
     t.keys("echo again-$((1+1))", "Enter")
     t.expect("and takes input", r"^again-2")
 
-    t.keys("pi", "Enter")
+    t.keys("clear; pi", "Enter")
     t.expect("an agent starts", r"^ready")
+    t.keys("finish", "Enter")
+    t.status("it works", r"agents 1[🌑-🌘]")
+    t.status("work that ends in view is no news", r"^(?!.*agents \d)")
+    t.prefix("c")
+    t.status("another window opens", r"^ work:2\.1 ")
+    time.sleep(1.5)
+    t.status("where it is still no news", r"^(?!.*agents \d)")
+    t.keys("exit", "Enter")
+    t.status("back to the agent", r"^ work:1\.1 ")
+    t.keys("finish", "Enter")
+    t.status("it works again", r"agents 1[🌑-🌘]")
+    t.keys("M-u")
+    t.expect("its work ends below a list", r"● done ")
+    t.close("the list closes")
+    t.status("and then it is seen", r"^(?!.*agents \d)")
+    t.keys("finish", "Enter")
+    t.status("it works below a popup", r"agents 1[🌑-🌘]")
+    t.keys("M-i")
+    t.expect("the launch menu opens", r"┌ Launch agent ┐")
+    t.keys("1")
+    t.expect("the popup says that it is done", r"agents 1✓", line=26)
+    t.keys("C-c")
+    t.expect("the popup closes", r"^[^│]*$", line=12)
+    t.status("and so does the status line, for a moment", r"agents 1✓")
+    t.status("and then it is seen", r"^(?!.*agents \d)")
+    t.keys("finish", "Enter")
+    t.status("it works once more", r"agents 1[🌑-🌘]")
+    t.mouse("O")
+    t.status("its work ends while another application is in front", r"agents 1✓")
+    time.sleep(1.5)
+    t.status("which stays", r"agents 1✓")
+    t.mouse("I")
+    time.sleep(0.5)
+    t.status("also for a moment after coming back", r"agents 1✓")
+    t.status("and then it is seen", r"^(?!.*agents \d)")
     t.keys("work", "Enter")
     t.status("and works", r"agents 1[🌑-🌘]")
     t.run("rex", "server", "stop")
