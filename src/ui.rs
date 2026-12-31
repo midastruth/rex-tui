@@ -437,7 +437,7 @@ fn status_left(app: &App, view: &ViewState) -> Vec<Segment> {
         ),
         segment(ARROW_RIGHT, style(FOREGROUND, MUTED)),
         segment(
-            format!(" {} ", app.user),
+            format!(" {} ", app.identity()),
             style(FOREGROUND, MUTED).add_modifier(bold),
         ),
         segment(ARROW_RIGHT, style(MUTED, Color::Reset)),
@@ -462,7 +462,7 @@ fn status_right(app: &App, view: &ViewState) -> Vec<Segment> {
     segments.push(segment(" ", text));
     let summary = app.agents.summary(app.animation_frame);
     let summary = if summary.is_empty() {
-        app.host.clone()
+        app.link.host.clone()
     } else {
         summary
     };
@@ -583,12 +583,23 @@ pub fn picker_areas(area: Rect) -> (Rect, Rect, Rect) {
     (frame, list, preview)
 }
 
+const SERVER_HELP: [&str; 7] = [
+    "Type an address to connect to it:",
+    "  ssh://user@host",
+    "  ssh://user@host:2222",
+    "",
+    "Put a name first to save it as well:",
+    "  build ssh://user@host",
+    "Saved servers are shared with `rex hosts`.",
+];
+
 fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Drawn) {
     let (frame, list, preview) = picker_areas(area);
     let title = match picker.kind {
         PickerKind::Agents => " Agent sessions ",
         PickerKind::Sessions => " Sessions ",
         PickerKind::Windows => " Windows ",
+        PickerKind::Servers => " Rex servers ",
     };
     draw_box(
         buffer,
@@ -624,6 +635,7 @@ fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Dra
     );
     let help = match picker.kind {
         PickerKind::Agents => "enter open · ^x kill · ^r kill all idle",
+        PickerKind::Servers => "enter connect",
         _ => "enter switch · ^x kill",
     };
     put(buffer, row(list.height - 1), 0, help, muted);
@@ -660,7 +672,18 @@ fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Dra
         width: preview.width.saturating_sub(1),
         ..preview
     };
-    if let Some((_, term)) = &picker.preview {
+    if picker.kind == PickerKind::Servers {
+        for (y, line) in SERVER_HELP.iter().enumerate() {
+            if y < usize::from(screen.height) {
+                let line_area = Rect {
+                    y: screen.y + y as u16,
+                    height: 1,
+                    ..screen
+                };
+                put(buffer, line_area, 1, line, popup_style());
+            }
+        }
+    } else if let Some((_, term)) = &picker.preview {
         // Show the part of the screen that is in use, from the bottom up.
         let used = term.grid().cursor.point.line.0.max(last_used_row(term)) as usize + 1;
         let skip = used.saturating_sub(usize::from(screen.height));

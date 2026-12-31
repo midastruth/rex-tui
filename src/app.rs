@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -22,13 +21,18 @@ use crate::keys::{self, Action, Direction};
 use crate::layout::{Border, PlacedLayer, SessionView, Window, centered, inner};
 use crate::overlay::{
     Confirm, ConfirmAction, LaunchMenu, Overlay, Picker, PickerKind, PickerRow, Prompt,
-    PromptOutcome, PromptPurpose,
+    PromptOutcome, PromptPurpose, ServerRow,
 };
 use crate::pane::{CopyOutcome, Pane, preview_term};
 use crate::proto::{Connection, ControlMessage, StreamItem};
+use crate::server::{self, Link, Server};
 use crate::ui;
 
 const MESSAGE_TIME: Duration = Duration::from_millis(1500);
+const ERROR_TIME: Duration = Duration::from_secs(8);
+/// How long to try to get a lost server back.
+const RECONNECT_TIME: Duration = Duration::from_secs(10);
+const REMOTE_RECONNECT_TIME: Duration = Duration::from_secs(300);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const ANIMATION_INTERVAL: Duration = Duration::from_millis(250);
 const RESIZE_STEP: i32 = 5;
@@ -70,7 +74,23 @@ pub enum Message {
         columns: usize,
         rows: usize,
     },
-    Reconnected(Result<Connection>),
+    /// A failed attempt to get a lost server back; more follow.
+    Reconnecting(String),
+    Reconnected(Box<Result<(Link, Connection)>>),
+    Hosts(Vec<Server>),
+    ServerReady(Box<Opened>),
+    ServerFailed(String),
+}
+
+/// A server this client has connected to, before anything is shown from it.
+pub struct Opened {
+    pub server: Server,
+    pub link: Link,
+    pub connection: Connection,
+    /// The session to show first.
+    pub session_id: String,
+    pub messages: mpsc::UnboundedSender<Message>,
+    pub receiver: mpsc::UnboundedReceiver<Message>,
 }
 
 /// Terminal output, on its own bounded channel so that a flood of it slows the
@@ -120,7 +140,10 @@ enum Drag {
 
 pub struct App {
     connection: Connection,
-    socket: PathBuf,
+    server: Server,
+    pub link: Link,
+    hosts: Vec<Server>,
+    connecting: bool,
     messages: mpsc::UnboundedSender<Message>,
     output: mpsc::Sender<Output>,
     pub area: Rect,
@@ -133,8 +156,6 @@ pub struct App {
     pub message: Option<(String, Instant)>,
     pub bells: HashSet<String>,
     pub animation_frame: usize,
-    pub user: String,
-    pub host: String,
     pub hits: Vec<(Rect, Hit)>,
     sessions: Vec<(String, String)>,
     directories: HashMap<String, String>,
@@ -151,30 +172,24 @@ pub struct App {
     pub dirty: bool,
     /// Set when the client should exit, with what to print afterwards.
     pub exit: Option<String>,
+    /// Set when the client should move to another server.
+    pub switch: Option<Box<Opened>>,
 }
 
 impl App {
     pub fn new(
-        connection: Connection,
-        socket: PathBuf,
-        messages: mpsc::UnboundedSender<Message>,
+        opened: Opened,
         output: mpsc::Sender<Output>,
         area: Rect,
-    ) -> Self {
+    ) -> (Self, mpsc::UnboundedReceiver<Message>) {
         let now = Instant::now();
-        let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
-            .or_else(|_| std::fs::read_to_string("/etc/hostname"))
-            .unwrap_or_default();
-        let host = host
-            .trim()
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .to_string();
-        Self {
-            connection,
-            socket,
-            messages,
+        let app = Self {
+            connection: opened.connection,
+            server: opened.server,
+            link: opened.link,
+            hosts: Vec::new(),
+            connecting: false,
+            messages: opened.messages,
             output,
             area,
             views: Vec::new(),
@@ -186,8 +201,6 @@ impl App {
             message: None,
             bells: HashSet::new(),
             animation_frame: 0,
-            user: std::env::var("USER").unwrap_or_else(|_| "rex".to_string()),
-            host,
             hits: Vec::new(),
             sessions: Vec::new(),
             directories: HashMap::new(),
@@ -203,7 +216,9 @@ impl App {
             connected: true,
             dirty: true,
             exit: None,
-        }
+            switch: None,
+        };
+        (app, opened.receiver)
     }
 
     /// Subscribe to every session and show the first one.
@@ -575,7 +590,22 @@ impl App {
         match message {
             Message::Control(ControlMessage::Event(event)) => self.handle_event(&event),
             Message::Control(ControlMessage::Closed) => self.reconnect(),
-            Message::Reconnected(result) => self.reconnected(result),
+            Message::Reconnecting(reason) => {
+                let text = format!("Rex server connection lost, reconnecting… ({reason})");
+                self.message = Some((text, Instant::now() + RECONNECT_TIME));
+                self.dirty = true;
+            }
+            Message::Reconnected(result) => self.reconnected(*result),
+            Message::Hosts(hosts) => {
+                self.hosts = hosts;
+                self.refresh_picker();
+            }
+            Message::ServerReady(opened) => self.switch = Some(opened),
+            Message::ServerFailed(reason) => {
+                self.connecting = false;
+                self.message = Some((reason, Instant::now() + ERROR_TIME));
+                self.dirty = true;
+            }
             Message::Notice(text) => self.notice(text),
             Message::OpenFailed(text) => {
                 if self.views.is_empty() {
@@ -866,32 +896,50 @@ impl App {
         self.connected = false;
         self.message = Some((
             "Rex server connection lost, reconnecting…".to_string(),
-            Instant::now() + Duration::from_secs(60),
+            Instant::now() + REMOTE_RECONNECT_TIME,
         ));
         self.dirty = true;
-        let socket = self.socket.clone();
+        let server = self.server.clone();
         let messages = self.messages.clone();
         tokio::spawn(async move {
-            let mut result = Err(anyhow!("not tried"));
-            for _ in 0..20 {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                result = open_connection(&socket, &messages).await;
-                if result.is_ok() {
-                    break;
+            // A network can be away for a while, such as when a laptop sleeps.
+            let remote = server.is_remote();
+            let limit = if remote {
+                REMOTE_RECONNECT_TIME
+            } else {
+                RECONNECT_TIME
+            };
+            let started = Instant::now();
+            let mut wait = Duration::from_millis(500);
+            loop {
+                tokio::time::sleep(wait).await;
+                // A server that was stopped on purpose is not started again.
+                let result = connect(&server, false, &messages).await;
+                match result {
+                    Err(error) if started.elapsed() < limit => {
+                        if remote {
+                            wait = (wait * 2).min(Duration::from_secs(10));
+                            let _ = messages.send(Message::Reconnecting(error.to_string()));
+                        }
+                    }
+                    result => {
+                        let _ = messages.send(Message::Reconnected(Box::new(result)));
+                        return;
+                    }
                 }
             }
-            let _ = messages.send(Message::Reconnected(result));
         });
     }
 
-    fn reconnected(&mut self, result: Result<Connection>) {
-        let connection = match result {
-            Ok(connection) => connection,
+    fn reconnected(&mut self, result: Result<(Link, Connection)>) {
+        let (link, connection) = match result {
+            Ok(opened) => opened,
             Err(_) => {
                 self.exit = Some("[lost server]".to_string());
                 return;
             }
         };
+        self.link = link;
         self.connection = connection;
         self.connected = true;
         self.message = None;
@@ -916,6 +964,13 @@ impl App {
             let target = kept.or(sessions.first()).map(|(id, _)| id.clone());
             attach(connection, messages, target.unwrap_or_default(), None).await;
         });
+    }
+
+    /// End this client at the server, so that it doesn't wait for a reconnect.
+    pub async fn close(self) {
+        self.connection.close();
+        // The close frame needs the tunnel, so keep that open for a moment.
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     // ── Time ────────────────────────────────────────────────────────────────
@@ -1036,6 +1091,7 @@ impl App {
         } else if let Some(Overlay::Picker(picker)) = &mut self.overlay {
             picker.query.insert(text);
             picker.selected = 0;
+            self.refresh_picker();
             self.request_preview();
             self.dirty = true;
         } else if self.overlay.is_none() && self.confirm.is_none() {
@@ -1317,6 +1373,7 @@ impl App {
                         }
                     }
                 }
+                self.refresh_picker();
                 self.request_preview();
             }
         }
@@ -1771,6 +1828,12 @@ impl App {
             }
             Action::ChooseSession => self.open_picker(PickerKind::Sessions),
             Action::ChooseWindow => self.open_picker(PickerKind::Windows),
+            Action::ChooseServer => {
+                self.open_picker(PickerKind::Servers);
+                self.background(|_| async {
+                    Ok(Some(Message::Hosts(server::saved_hosts().await?)))
+                });
+            }
             Action::Detach => {
                 if self.views.len() > 1 {
                     self.close_popup();
@@ -1797,6 +1860,10 @@ impl App {
             }
             Action::FileManager => {
                 let Some(focused) = focused else { return };
+                if self.server.is_remote() {
+                    self.notice("The file manager can't show a directory on another machine");
+                    return;
+                }
                 self.background(|connection| async move {
                     let directory = working_directory(&connection, &session_id, &focused).await;
                     std::process::Command::new("xdg-open")
@@ -1822,7 +1889,7 @@ impl App {
                 match existing {
                     Some((session, _)) => self.open(session.clone(), Some(PI_POPUP)),
                     None => {
-                        let home = std::env::var("HOME").unwrap_or_default();
+                        let home = &self.link.home;
                         self.create_session(
                             Some(PI_SESSION.to_string()),
                             Some(vec!["pi".to_string()]),
@@ -2041,6 +2108,7 @@ impl App {
             PickerKind::Agents => self.agent_rows(),
             PickerKind::Sessions => self.session_rows(),
             PickerKind::Windows => self.window_rows(),
+            PickerKind::Servers => self.server_rows(&picker.query.text),
         };
         if let Some(Overlay::Picker(picker)) = &mut self.overlay {
             picker.set_rows(rows);
@@ -2055,13 +2123,13 @@ impl App {
         };
         let mut agents: Vec<_> = self.agents.by_block.iter().collect();
         agents.sort_by_key(|(block, agent)| (agent.state.rank(), agent.changed.elapsed(), *block));
-        let home = std::env::var("HOME").unwrap_or_default();
+        let home = &self.link.home;
         agents
             .into_iter()
             .map(|(block_id, agent)| {
                 let label = label_of(&agent.session_id);
                 let managed = label.strip_prefix(SESSION_PREFIX);
-                let path = match agent.cwd.strip_prefix(&home) {
+                let path = match agent.cwd.strip_prefix(home) {
                     Some(rest) if !home.is_empty() => format!("~{rest}"),
                     _ => agent.cwd.clone(),
                 };
@@ -2079,6 +2147,7 @@ impl App {
                     block_id: Some(block_id.clone()),
                     killable: managed.is_some(),
                     protected: self.session_is_protected(&agent.session_id),
+                    server: None,
                 }
             })
             .collect()
@@ -2102,6 +2171,7 @@ impl App {
                 block_id: self.block_to_preview(session_id),
                 killable: true,
                 protected: self.session_is_protected(session_id),
+                server: None,
             })
             .collect()
     }
@@ -2142,14 +2212,98 @@ impl App {
                 block_id: window.focused_block_id.clone(),
                 killable: true,
                 protected: false,
+                server: None,
             })
             .collect()
+    }
+
+    /// This machine, the saved hosts, and an address being typed.
+    fn server_rows(&self, query: &[char]) -> Vec<PickerRow> {
+        let row = |text: String, server: Server, save| PickerRow {
+            text,
+            session_id: String::new(),
+            window_id: None,
+            block_id: None,
+            killable: false,
+            protected: false,
+            server: Some(ServerRow { server, save }),
+        };
+        let known = std::iter::once(Server::this_machine()).chain(self.hosts.iter().cloned());
+        let mut rows: Vec<PickerRow> = known
+            .map(|server| {
+                let current = if server == self.server {
+                    " (connected)"
+                } else {
+                    ""
+                };
+                let address = server.endpoints.iter().find_map(|endpoint| match endpoint {
+                    server::Endpoint::Ssh { destination, .. } => Some(format!("  {destination}")),
+                    _ => None,
+                });
+                let address = address.unwrap_or_default();
+                row(format!("{}{current}{address}", server.name), server, None)
+            })
+            .collect();
+        let query: String = query.iter().collect();
+        if let Some(start) = query.find("ssh://") {
+            let (name, address) = (query[..start].trim(), query[start..].trim());
+            if let Some(Ok(mut server)) = Server::from_address(address) {
+                rows.push(if name.is_empty() {
+                    row(format!("Connect to {address}"), server, None)
+                } else {
+                    server.name = name.to_string();
+                    let save = Some((name.to_string(), address.to_string()));
+                    row(format!("Save {name} as {address}"), server, save)
+                });
+            }
+        }
+        rows
+    }
+
+    /// Connect to another server; this one stays on screen until that works.
+    fn connect_to(&mut self, row: ServerRow) {
+        if self.connecting {
+            self.notice("Still connecting to another server");
+            return;
+        }
+        if row.server == self.server {
+            return;
+        }
+        self.connecting = true;
+        let text = format!("Connecting to {}…", row.server.name);
+        self.message = Some((text, Instant::now() + Duration::from_secs(60)));
+        let messages = self.messages.clone();
+        tokio::spawn(async move {
+            let opened = async {
+                if let Some((name, address)) = &row.save {
+                    server::save_host(name, address).await?;
+                }
+                let mut opened = Opened::open(row.server).await?;
+                opened.show_first_session().await?;
+                anyhow::Ok(opened)
+            };
+            let _ = messages.send(match opened.await {
+                Ok(opened) => Message::ServerReady(Box::new(opened)),
+                Err(error) => Message::ServerFailed(format!("{error:#}")),
+            });
+        });
+    }
+
+    /// Who the server runs as, and where, if that is another machine.
+    pub fn identity(&self) -> String {
+        match self.server.is_remote() {
+            true => format!("{}@{}", self.link.user, self.link.host),
+            false => self.link.user.clone(),
+        }
     }
 
     fn request_preview(&mut self) {
         let Some(Overlay::Picker(picker)) = &mut self.overlay else {
             return;
         };
+        if picker.kind == PickerKind::Servers {
+            return;
+        }
         let row = picker.current().cloned();
         let shown = picker.preview.as_ref().map(|(block, _)| block);
         if shown != row.as_ref().and_then(|row| row.block_id.as_ref()) {
@@ -2193,6 +2347,10 @@ impl App {
         let kind = picker.kind;
         self.overlay = None;
         self.dirty = true;
+        if let Some(server) = row.server {
+            self.connect_to(server);
+            return;
+        }
         if let Some(window_id) = row.window_id {
             self.focus_window(&window_id);
             return;
@@ -2278,8 +2436,61 @@ impl App {
 
 // ── Background work ─────────────────────────────────────────────────────────
 
+impl Opened {
+    pub async fn open(server: Server) -> Result<Self> {
+        let (messages, receiver) = mpsc::unbounded_channel();
+        let (link, connection) = connect(&server, true, &messages).await?;
+        Ok(Self {
+            server,
+            link,
+            connection,
+            session_id: String::new(),
+            messages,
+            receiver,
+        })
+    }
+
+    /// Choose the first session a person made, creating one if there is none.
+    pub async fn show_first_session(&mut self) -> Result<()> {
+        let sessions = list_sessions(&self.connection).await?;
+        let ordinary = sessions
+            .iter()
+            .find(|(_, label)| !label.starts_with(SESSION_PREFIX));
+        match ordinary.or(sessions.first()) {
+            Some((session_id, _)) => self.session_id = session_id.clone(),
+            None => self.show_new_session(None).await?,
+        }
+        Ok(())
+    }
+
+    pub async fn show_new_session(&mut self, label: Option<String>) -> Result<()> {
+        // Another machine doesn't have this directory; Rex uses the home there.
+        let directory = std::env::current_dir()
+            .ok()
+            .filter(|_| !self.server.is_remote())
+            .map(|path| path.display().to_string());
+        let mut request = json!({"initial_windows": [{"layout": shell_layout(None, directory)}]});
+        if let Some(label) = label {
+            request["label"] = label.into();
+        }
+        let reply = self.connection.call("session.create", request).await?;
+        self.session_id = reply["session_id"].as_str().unwrap_or_default().to_string();
+        Ok(())
+    }
+}
+
+async fn connect(
+    server: &Server,
+    start: bool,
+    messages: &mpsc::UnboundedSender<Message>,
+) -> Result<(Link, Connection)> {
+    let link = Link::open(server, start).await?;
+    let connection = open_connection(&link.socket, messages).await?;
+    Ok((link, connection))
+}
+
 /// Connect, passing the connection's events on as messages.
-pub async fn open_connection(
+async fn open_connection(
     socket: &std::path::Path,
     messages: &mpsc::UnboundedSender<Message>,
 ) -> Result<Connection> {

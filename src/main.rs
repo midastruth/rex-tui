@@ -5,6 +5,7 @@ mod layout;
 mod overlay;
 mod pane;
 mod proto;
+mod server;
 mod ui;
 
 use std::io::{Write, stdout};
@@ -29,11 +30,10 @@ use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
-use serde_json::{Value, json};
-use tokio::process::Command;
 use tokio::sync::mpsc;
 
-use crate::app::{App, Message, Output, list_sessions, open_connection, shell_layout};
+use crate::app::{App, Message, Opened, Output, list_sessions};
+use crate::server::Server;
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(8);
 
@@ -45,10 +45,16 @@ Usage:
   rex-tui new [LABEL]          create a session and show it
   rex-tui keys                 print the key bindings
 
+An ssh://[USER@]HOST[:PORT] address anywhere uses the server on that machine:
+  rex-tui ssh://alice@build
+  rex-tui new work ssh://alice@build
+
 Options:
-  --socket PATH   the Rex server's Unix socket (default: found with `rex`)
-  -h, --help      print this help
-  -V, --version   print the version
+  -S, --server SERVER   use SERVER: an address, or a label from `rex hosts`
+                        (default: $REX_SERVER, or this machine's server)
+  --socket PATH         use the server at this Unix socket
+  -h, --help            print this help
+  -V, --version         print the version
 ";
 
 enum Request {
@@ -68,7 +74,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<()> {
-    let mut socket = None;
+    let mut server = None;
     let mut words = Vec::new();
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
@@ -82,9 +88,15 @@ async fn run() -> Result<()> {
                 return Ok(());
             }
             "--socket" => {
-                socket = Some(PathBuf::from(
-                    arguments.next().context("--socket needs a path")?,
-                ));
+                let path = arguments.next().context("--socket needs a path")?;
+                server = Some(Server::socket(PathBuf::from(path)));
+            }
+            "-S" | "--server" => {
+                let value = arguments.next().context("--server needs a value")?;
+                server = Some(Server::resolve(&value).await?);
+            }
+            address if address.starts_with("ssh://") => {
+                server = Some(Server::resolve(address).await?);
             }
             option if option.starts_with('-') => bail!("unknown option {option}; see --help"),
             _ => words.push(argument),
@@ -108,135 +120,98 @@ async fn run() -> Result<()> {
         bail!("already inside a Rex terminal; unset REX_BLOCK to nest anyway");
     }
 
-    let socket = match socket {
-        Some(socket) => socket,
-        None => find_socket().await?,
+    let server = match server {
+        Some(server) => server,
+        None => match std::env::var("REX_SERVER") {
+            Ok(value) if !value.is_empty() => Server::resolve(&value).await?,
+            _ => Server::this_machine(),
+        },
     };
-    let (messages, message_receiver) = mpsc::unbounded_channel();
-    let connection = open_connection(&socket, &messages).await?;
-    let sessions = list_sessions(&connection).await?;
-    let label = match request {
-        Request::Attach(None) if sessions.is_empty() => None,
-        Request::Attach(None) => {
-            let ordinary = sessions
-                .iter()
-                .find(|(_, label)| !label.starts_with(agents::SESSION_PREFIX));
-            Some(ordinary.unwrap_or(&sessions[0]).0.clone())
-        }
+    if server.is_remote() {
+        eprintln!("Connecting to {}…", server.name);
+    }
+    let mut opened = Opened::open(server).await?;
+    match request {
+        Request::Attach(None) => opened.show_first_session().await?,
         Request::Attach(Some(name)) => {
+            let sessions = list_sessions(&opened.connection).await?;
             let found = sessions
-                .iter()
+                .into_iter()
                 .find(|(id, label)| *id == name || *label == name);
-            Some(
-                found
-                    .with_context(|| format!("can't find session: {name}"))?
-                    .0
-                    .clone(),
-            )
+            let (session_id, _) = found.with_context(|| format!("can't find session: {name}"))?;
+            opened.session_id = session_id;
         }
         Request::New(label) => {
-            if let Some(label) = &label
-                && sessions.iter().any(|(_, known)| known == label)
-            {
-                bail!("duplicate session: {label}");
+            if let Some(label) = &label {
+                let sessions = list_sessions(&opened.connection).await?;
+                if sessions.iter().any(|(_, known)| known == label) {
+                    bail!("duplicate session: {label}");
+                }
             }
-            Some(create_session(&connection, label).await?)
+            opened.show_new_session(label).await?;
         }
-    };
-    let session_id = match label {
-        Some(session_id) => session_id,
-        None => create_session(&connection, None).await?,
-    };
+    }
 
-    let (output, output_receiver) = mpsc::channel(64);
     let (width, height) = terminal::size().context("rex-tui needs a terminal")?;
-    let area = Rect::new(0, 0, width, height);
-    let mut app = App::new(connection, socket, messages, output, area);
-    app.start(&session_id).await?;
-
+    let mut area = Rect::new(0, 0, width, height);
     let farewell = {
         let _screen = Screen::enter()?;
-        event_loop(&mut app, message_receiver, output_receiver).await?
+        let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+        let mut input = EventStream::new();
+        // Each server gets a fresh state, so nothing of the last one is left.
+        loop {
+            let session_id = opened.session_id.clone();
+            let (output, output_receiver) = mpsc::channel(64);
+            let (mut app, messages) = App::new(opened, output, area);
+            app.start(&session_id).await?;
+            let end = event_loop(
+                &mut app,
+                &mut terminal,
+                &mut input,
+                messages,
+                output_receiver,
+            )
+            .await?;
+            area = app.area;
+            app.close().await;
+            match end {
+                End::Exit(farewell) => break farewell,
+                End::Switch(next) => opened = *next,
+            }
+        }
     };
-    // Dropping the app closes its connection; give the close frame a moment.
-    drop(app);
-    tokio::time::sleep(Duration::from_millis(20)).await;
     println!("{farewell}");
     Ok(())
 }
 
-async fn create_session(connection: &proto::Connection, label: Option<String>) -> Result<String> {
-    let directory = std::env::current_dir()
-        .ok()
-        .map(|path| path.display().to_string());
-    let mut request = json!({"initial_windows": [{"layout": shell_layout(None, directory)}]});
-    if let Some(label) = label {
-        request["label"] = label.into();
-    }
-    let reply = connection.call("session.create", request).await?;
-    Ok(reply["session_id"].as_str().unwrap_or_default().to_string())
-}
-
-/// Ask `rex` where the local server listens, starting it if needed.
-async fn find_socket() -> Result<PathBuf> {
-    if let Some(path) = std::env::var("REX_SERVER")
-        .ok()
-        .as_deref()
-        .and_then(unix_path)
-    {
-        return Ok(path);
-    }
-    if let Some(path) = server_endpoint().await? {
-        return Ok(path);
-    }
-    let started = Command::new("rex")
-        .args(["server", "start"])
-        .output()
-        .await?;
-    if !started.status.success() {
-        bail!(
-            "cannot start the Rex server: {}",
-            String::from_utf8_lossy(&started.stderr).trim()
-        );
-    }
-    server_endpoint()
-        .await?
-        .context("the Rex server has no Unix socket")
-}
-
-async fn server_endpoint() -> Result<Option<PathBuf>> {
-    let status = Command::new("rex")
-        .args(["server", "status", "--json"])
-        .output()
-        .await
-        .context("cannot run `rex`; install it from https://www.superlogical.com/rex/download")?;
-    let status: Value = serde_json::from_slice(&status.stdout).unwrap_or_default();
-    Ok(status["endpoint"].as_str().and_then(unix_path))
-}
-
-fn unix_path(endpoint: &str) -> Option<PathBuf> {
-    endpoint.strip_prefix("unix://").map(PathBuf::from)
+/// Why the event loop ended.
+enum End {
+    Exit(String),
+    Switch(Box<Opened>),
 }
 
 async fn event_loop(
     app: &mut App,
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    input: &mut EventStream,
     mut messages: mpsc::UnboundedReceiver<Message>,
     mut output: mpsc::Receiver<Output>,
-) -> Result<String> {
-    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    let mut input = EventStream::new();
+) -> Result<End> {
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut last_frame = Instant::now() - FRAME_INTERVAL;
     let mut cursor_shape = CursorShape::Block;
     loop {
         if let Some(farewell) = app.exit.take() {
-            return Ok(farewell);
+            return Ok(End::Exit(farewell));
+        }
+        if let Some(opened) = app.switch.take() {
+            return Ok(End::Switch(opened));
         }
         if app.dirty && last_frame.elapsed() >= FRAME_INTERVAL {
             app.dirty = false;
             last_frame = Instant::now();
-            draw(app, &mut terminal, &mut cursor_shape)?;
+            draw(app, terminal, &mut cursor_shape)?;
         }
         let mut deadline = app.next_deadline();
         if app.dirty {
@@ -246,12 +221,12 @@ async fn event_loop(
             biased;
             event = input.next() => match event {
                 Some(event) => app.handle_input(event?),
-                None => return Ok("[lost tty]".to_string()),
+                None => return Ok(End::Exit("[lost tty]".to_string())),
             },
             Some(message) = messages.recv() => app.handle_message(message),
             Some(output) = output.recv() => app.handle_output(output),
-            _ = hangup.recv() => return Ok("[hangup]".to_string()),
-            _ = terminate.recv() => return Ok("[terminated]".to_string()),
+            _ = hangup.recv() => return Ok(End::Exit("[hangup]".to_string())),
+            _ = terminate.recv() => return Ok(End::Exit("[terminated]".to_string())),
             () = tokio::time::sleep_until(deadline.into()) => {}
         }
         app.tick();

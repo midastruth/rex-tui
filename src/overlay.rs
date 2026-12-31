@@ -5,6 +5,7 @@ use alacritty_terminal::term::Term;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::keys;
+use crate::server::Server;
 
 pub struct Prompt {
     pub label: String,
@@ -117,6 +118,7 @@ pub enum PickerKind {
     Agents,
     Sessions,
     Windows,
+    Servers,
 }
 
 #[derive(Clone)]
@@ -129,6 +131,14 @@ pub struct PickerRow {
     pub killable: bool,
     /// Bulk kill leaves working and blocked agents alone.
     pub protected: bool,
+    pub server: Option<ServerRow>,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ServerRow {
+    pub server: Server,
+    /// Save it under this name and address before connecting.
+    pub save: Option<(String, String)>,
 }
 
 pub struct Picker {
@@ -182,6 +192,7 @@ impl Picker {
                 row.session_id.clone(),
                 row.window_id.clone(),
                 row.block_id.clone(),
+                row.server.clone(),
             )
         };
         let selected = self.current().map(target);
@@ -212,6 +223,7 @@ mod tests {
             block_id: None,
             killable: true,
             protected: false,
+            server: None,
         }
     }
 

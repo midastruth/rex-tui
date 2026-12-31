@@ -56,6 +56,11 @@ async fn open_websocket(
 }
 
 impl Connection {
+    /// End the connection now, even if background work still holds a handle.
+    pub fn close(&self) {
+        let _ = self.outgoing.send(Message::Close(None));
+    }
+
     pub async fn open(
         socket: &Path,
         events: mpsc::UnboundedSender<ControlMessage>,

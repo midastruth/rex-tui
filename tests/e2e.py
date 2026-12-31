@@ -2,13 +2,14 @@
 """Drive rex-tui in a real terminal (tmux) against a private Rex server.
 
 Usage: cargo build && python3 tests/e2e.py
-Needs `rex` and `tmux`. Your own Rex and tmux servers are not touched.
+Needs `rex` and `tmux`, and `sshd` for the part about other machines. Your own Rex and tmux servers are not touched.
 """
 
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BINARY = ROOT / "target/debug/rex-tui"
+SSHD_PATH = f"{os.environ['PATH']}:/usr/sbin:/sbin"
 AGENT = r"""#!/bin/bash
 report() { printf '\e]7501;state=%s:app=pi\e\\' "$1"; }
 report idle; echo ready
@@ -32,11 +34,13 @@ done
 class Harness:
     def __init__(self, home: Path):
         self.home = home
+        self.runtime = home / "run"
+        self.runtime.mkdir(mode=0o700)
         self.tmux = ["tmux", "-S", str(home / "tmux.sock"), "-f", "/dev/null"]
         kept = {k: v for k, v in os.environ.items() if not k.startswith(("REX_", "TMUX", "XDG_"))}
         self.env = {
             **kept, "HOME": str(home), "USER": "tester", "SHELL": "/bin/bash", "LANG": "C.UTF-8",
-            "TERM": "xterm-256color", "PATH": f"{home}/bin:{kept['PATH']}",
+            "TMPDIR": str(self.runtime), "TERM": "xterm-256color", "PATH": f"{home}/bin:{kept['PATH']}",
         }
 
     def run(self, *command: str) -> str:
@@ -172,6 +176,77 @@ def scenario(t: Harness) -> None:
     assert [session["label"] for session in sessions] == ["work"], sessions
 
 
+def start_sshd(t: Harness) -> tuple[subprocess.Popen, int]:
+    """Serve ssh on localhost, with a second home that has its own Rex server."""
+    remote = t.home / "remote"
+    remote.mkdir()
+    for key in ("host_key", "user_key"):
+        t.run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(t.home / key))
+    path = f"{t.home}/bin:{os.environ['PATH']}"
+    public = (t.home / "user_key.pub").read_text()
+    (t.home / "authorized").write_text(f'environment="HOME={remote}",environment="PATH={path}" {public}')
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    options = {
+        "ListenAddress": "127.0.0.1", "HostKey": t.home / "host_key", "PidFile": "none",
+        "AuthorizedKeysFile": t.home / "authorized", "StrictModes": "no",
+        "PermitUserEnvironment": "yes", "PasswordAuthentication": "no",
+    }
+    command = [shutil.which("sshd", path=SSHD_PATH), "-D", "-e", "-f", "/dev/null", "-p", str(port)]
+    for name, value in options.items():
+        command += ["-o", f"{name}={value}"]
+    sshd = subprocess.Popen(command, stderr=subprocess.DEVNULL)
+    # ssh finds its configuration through the account, not HOME.
+    (t.home / "ssh_config").write_text(
+        f"IdentityFile {t.home}/user_key\nIdentitiesOnly yes\n"
+        "StrictHostKeyChecking no\nUserKnownHostsFile /dev/null\nLogLevel ERROR\n")
+    (t.home / "bin/ssh").write_text(
+        f'#!/bin/sh\nexec {shutil.which("ssh")} -F {t.home}/ssh_config "$@"\n')
+    (t.home / "bin/ssh").chmod(0o755)
+    return sshd, port
+
+
+def remote_scenario(t: Harness, port: int) -> None:
+    user = t.run("id", "-un").strip()
+    address = f"ssh://{user}@127.0.0.1:{port}"
+    t.run(*t.tmux, "kill-server")
+    t.start(f"new far {address}")
+    t.status("ssh:// starts and shows the other server", rf"^ far:0\.1 .* {user}@\S+ ")
+    t.keys("echo $HOME", "Enter")
+    t.expect("its programs run there", r"/remote$")
+
+    t.run("pkill", "-f", f"ssh .*-N .*{re.escape(address)}")
+    t.status("a broken tunnel is reported", r"connection lost")
+    t.status("and is opened again", r"^ far:0\.1 ")
+    t.keys("echo back-$((40+2))", "Enter")
+    t.expect("and takes input", r"^back-42")
+
+    t.prefix("S")
+    t.expect("prefix S lists servers", r"this machine")
+    t.keys("this", "Enter")
+    t.status("choosing this machine switches to it", r"^ work:1\.1 .* tester ")
+    t.prefix("S")
+    t.expect("the picker opens again", r"┌ Rex servers ")
+    t.keys("ssh://127.0.0.1:1", "Enter")
+    t.status("a failed connection says why", r"refused")
+    t.keys("echo here-$((40+2))", "Enter")
+    t.expect("and leaves the current server usable", r"^here-42")
+    t.prefix("S")
+    t.expect("the picker opens again", r"┌ Rex servers ")
+    t.keys(f"build {address}", "Enter")
+    t.status("a typed address is saved and connected", r"^ far:0\.1 ")
+    hosts = json.loads(t.run("rex", "hosts", "--json"))["hosts"]
+    assert [host["host"]["endpoints"] for host in hosts] == [[address]], hosts
+
+    t.keys("C-M-d")
+    t.expect("C-M-d detaches", r"detached \(from session far\)")
+    assert not list(t.runtime.glob("rex-tui-*")), "a tunnel was left behind"
+    t.run(*t.tmux, "kill-server")
+    t.start("-S build")
+    t.status("a saved name connects", r"^ far:0\.1 ")
+
+
 def main() -> None:
     for program in ("rex", "tmux"):
         if not shutil.which(program):
@@ -184,9 +259,19 @@ def main() -> None:
         # A login shell's startup files can reset PATH.
         (home / ".bash_profile").write_text(f"PATH={home}/bin:$PATH\nPS1='$ '\n")
         t = Harness(home)
+        sshd = None
         try:
             scenario(t)
+            if shutil.which("sshd", path=SSHD_PATH):
+                sshd, port = start_sshd(t)
+                remote_scenario(t, port)
+            else:
+                print("skip  other machines: no sshd")
         finally:
+            if sshd:
+                sshd.kill()
+                far = {**t.env, "HOME": str(home / "remote")}
+                subprocess.run(["rex", "server", "stop"], env=far, capture_output=True)
             subprocess.run([*t.tmux, "kill-server"], env=t.env, capture_output=True)
             subprocess.run(["rex", "server", "stop"], env=t.env, capture_output=True)
     print("all passed")
