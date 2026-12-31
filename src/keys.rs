@@ -264,6 +264,30 @@ pub const BINDINGS: &[Binding] = &[
     root("M-i", AgentLauncher, "Launch an agent"),
 ];
 
+impl Action {
+    /// The heading this action has in the help popup.
+    pub fn section(self) -> &'static str {
+        match self {
+            SendPrefix | ReloadConfig | Action::Help => "General",
+            Split { .. }
+            | KillPane
+            | KillOtherPanes
+            | ZoomPane
+            | LastPane
+            | SwapPane { .. }
+            | Focus(_)
+            | Resize(_) => "Panes",
+            RenameWindow | NewWindow | KillWindow | SelectWindow(_) | StepWindow(_)
+            | SwapWindow(_) | LastWindow | ChooseWindow => "Windows",
+            RenameSession | NewSession | KillSession | StepSession(_) | ChooseSession
+            | ChooseServer | Detach | UndoClose => "Sessions",
+            Action::CopyMode | CopyModePageUp | Paste => "Copy and paste",
+            FileManager | HunkDiff | Nvim | FindFiles | PiPopup => "Tools",
+            AgentPicker | AgentLauncher => "Agents",
+        }
+    }
+}
+
 /// Copy-mode keys are matched in `pane.rs`; these lines are for the help popup.
 pub const COPY_MODE_HELP: &[(&str, &str)] = &[
     ("h j k l", "Move"),

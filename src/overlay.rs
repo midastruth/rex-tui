@@ -4,6 +4,7 @@ use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::term::Term;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::agents::State;
 use crate::keys::{self, Action};
 use crate::server::Server;
 
@@ -55,8 +56,17 @@ impl Prompt {
                     self.text.clear();
                     self.cursor = 0;
                 }
+                KeyCode::Char('k') => self.text.truncate(self.cursor),
+                KeyCode::Char('w') | KeyCode::Backspace => self.delete_word(),
                 _ => {}
             }
+            return PromptOutcome::Editing;
+        }
+        if modifiers.contains(KeyModifiers::ALT) {
+            if code == KeyCode::Backspace {
+                self.delete_word();
+            }
+            // Other keys with Alt are shortcuts, not text.
             return PromptOutcome::Editing;
         }
         match code {
@@ -77,6 +87,17 @@ impl Prompt {
             _ => {}
         }
         PromptOutcome::Editing
+    }
+
+    /// Delete the word before the cursor, as a shell does.
+    fn delete_word(&mut self) {
+        let before = &self.text[..self.cursor];
+        let end = before.iter().rposition(|c| !c.is_whitespace());
+        let start = end
+            .and_then(|end| before[..end].iter().rposition(|c| c.is_whitespace()))
+            .map_or(0, |space| space + 1);
+        self.text.drain(start..self.cursor);
+        self.cursor = start;
     }
 
     pub fn insert(&mut self, text: &str) {
@@ -103,9 +124,12 @@ pub enum ConfirmAction {
         session_id: String,
         window_id: String,
     },
-    Sessions {
-        session_ids: Vec<String>,
-        from_picker: bool,
+    Session {
+        session_id: String,
+    },
+    /// Agents that were not busy, as sessions and blocks.
+    Agents {
+        targets: Vec<(String, String)>,
     },
 }
 
@@ -138,6 +162,12 @@ pub enum PickerKind {
 #[derive(Clone)]
 pub struct PickerRow {
     pub text: String,
+    /// Shown after the text. The query doesn't search it.
+    pub detail: String,
+    /// What the agent in it does. Its name is searched too.
+    pub state: Option<State>,
+    /// Shown above the preview, and searched.
+    pub heading: String,
     pub session_id: String,
     pub window_id: Option<String>,
     /// The terminal to preview and focus.
@@ -175,14 +205,19 @@ impl Picker {
         }
     }
 
+    /// The words that a row must hold.
+    pub fn words(&self) -> Vec<String> {
+        words(&self.query)
+    }
+
     /// Rows that hold every word of the query, ignoring case.
     pub fn matches(&self) -> Vec<&PickerRow> {
-        let query: String = self.query.text.iter().collect::<String>().to_lowercase();
-        let words: Vec<&str> = query.split_whitespace().collect();
+        let words = self.words();
         self.rows
             .iter()
             .filter(|row| {
-                let text = row.text.to_lowercase();
+                let state = row.state.map_or("", State::label);
+                let text = format!("{state} {} {}", row.text, row.heading).to_lowercase();
                 words.iter().all(|word| text.contains(word))
             })
             .collect()
@@ -219,11 +254,48 @@ impl Picker {
     }
 }
 
+fn words(query: &Prompt) -> Vec<String> {
+    let query: String = query.text.iter().collect();
+    let words = query.split_whitespace();
+    words.map(str::to_lowercase).collect()
+}
+
+/// The key list, which `/` searches as in `less`.
+pub struct Help {
+    pub scroll: usize,
+    pub query: Prompt,
+    pub typing: bool,
+}
+
+impl Help {
+    pub fn new() -> Self {
+        Self {
+            scroll: 0,
+            query: Prompt::new("/", "", PromptPurpose::Search { forward: true }),
+            typing: false,
+        }
+    }
+
+    pub fn words(&self) -> Vec<String> {
+        words(&self.query)
+    }
+
+    /// Enter keeps the search and gives the scrolling keys back; Escape ends it.
+    pub fn type_key(&mut self, event: KeyEvent) {
+        self.scroll = 0;
+        match self.query.key(event) {
+            PromptOutcome::Editing => {}
+            PromptOutcome::Submitted => self.typing = false,
+            PromptOutcome::Cancelled => *self = Self::new(),
+        }
+    }
+}
+
 pub enum Overlay {
     LaunchMenu(LaunchMenu),
     SessionMenu(SessionMenu),
     Picker(Box<Picker>),
-    Help { scroll: usize },
+    Help(Help),
 }
 
 #[cfg(test)]
@@ -233,6 +305,9 @@ mod tests {
     fn row(text: &str) -> PickerRow {
         PickerRow {
             text: text.into(),
+            detail: "detail".into(),
+            state: None,
+            heading: String::new(),
             session_id: text.into(),
             window_id: None,
             block_id: None,
@@ -250,7 +325,7 @@ mod tests {
         assert_eq!(picker.current().unwrap().text, "c");
         picker.set_rows(vec![row("c"), row("a")]);
         assert_eq!(picker.current().unwrap().text, "c");
-        picker.query.insert("zzz");
+        picker.query.insert("detail");
         picker.set_rows(vec![row("a")]);
         assert!(picker.current().is_none());
     }
@@ -263,5 +338,11 @@ mod tests {
         prompt.key(KeyEvent::from(KeyCode::End));
         prompt.key(KeyEvent::from(KeyCode::Backspace));
         assert_eq!(prompt.text.iter().collect::<String>(), "ab");
+        prompt.insert(" cd  ");
+        prompt.key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT));
+        prompt.key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(prompt.text.iter().collect::<String>(), "ab ");
+        prompt.key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(prompt.text.iter().collect::<String>(), "");
     }
 }

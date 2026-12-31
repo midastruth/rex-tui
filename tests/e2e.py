@@ -60,6 +60,14 @@ class Harness:
         for option in (["-g", "status", "off"], ["-s", "escape-time", "0"], ["-g", "prefix", "None"]):
             self.run(*self.tmux, "set-option", *option)
 
+    def end(self) -> None:
+        """Stop tmux, and wait, as a client that comes too early would reach the server that is leaving."""
+        server = int(self.run(*self.tmux, "display-message", "-p", "#{pid}"))
+        self.run(*self.tmux, "kill-server")
+        deadline = time.monotonic() + 5
+        while Path(f"/proc/{server}").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+
     def keys(self, *keys: str) -> None:
         self.run(*self.tmux, "send-keys", *keys)
 
@@ -84,6 +92,11 @@ class Harness:
             time.sleep(0.03)
         print(f"FAIL  {what}: no match for {pattern!r}\n" + "\n".join(self.screen()))
         sys.exit(1)
+
+    def close(self, what: str) -> None:
+        """Escape from a list or menu. A key sent before it is gone would arrive as Alt and that key."""
+        self.keys("Escape")
+        self.expect(what, r"\A(?![\s\S]*┌ \w)")
 
     def status(self, what: str, pattern: str) -> None:
         self.expect(what, pattern, line=29)
@@ -115,6 +128,7 @@ def scenario(t: Harness) -> None:
     t.expect("dragging moves the border", r"^.{40}│", line=0)
     t.prefix("z")
     t.expect("prefix z zooms", r"^[^│]*$", line=0)
+    t.status("the status line says so", r"^ work:0\.\d Z ")
     t.prefix("z")
 
     t.keys("clear; seq 1 100", "Enter")
@@ -170,23 +184,24 @@ def scenario(t: Harness) -> None:
     t.expect("C-M-d closes the popup", r"^[^│]*$", line=3)
     t.run("rex", "kill", "agent-pi-alyn")
 
+    for directory in ("project/.git", "project/src", "other/project/.git"):
+        (t.home / directory).mkdir(parents=True)
     t.prefix("y")
     t.expect("prefix y shows the launch menu", r"┌ Launch agent ┐")
-    t.keys("Escape")
-    t.expect("escape closes it", r"^[^┌]*$", line=12)
+    t.close("escape closes it")
     t.keys("M-i")
     t.expect("M-i shows it too", r"┌ Launch agent ┐")
     t.keys("1")
     t.expect("the agent opens in a popup", r"│ready ")
-    t.expect("the popup has its own status line", r"agent-pi-1:0\.1", line=26)
+    t.expect("the popup has its own status line", r"│ agent-project:0\.1 .* 0 . pi-1 ", line=26)
     t.keys("work", "Enter")
     t.keys("C-M-d")
     t.status("a working agent shows in the status line", r"agents 1[🌑-🌘]")
     t.status("finished work shows as done until seen", r"agents 1✓")
     t.keys("M-u")
-    t.expect("the picker lists and previews it", r"🔵 done +pi-1 .*│")
+    t.expect("the picker lists and previews it", r"● done +pi-1 .*│")
     t.keys("Enter")
-    t.expect("opening it", r"agent-pi-1:0\.1")
+    t.expect("opening it", r"│ agent-project:0\.1 ")
     t.keys("block", "Enter")
     t.expect("a blocked agent shows in the status line", r"agents 1●")
     t.prefix("u")
@@ -194,7 +209,89 @@ def scenario(t: Harness) -> None:
     t.status("bulk kill spares a blocked agent", r"No idle or finished agent")
     t.keys("C-x")
     t.expect("ctrl-x kills it", r"0/0")
+    t.expect("an empty list says what to do", r"No agents running\. M-i launches one\.")
+    t.keys("M-i")
+    t.expect("and M-i does it there too", r"┌ Launch agent ┐")
+    t.close("escape closes the menu")
+
+    def sessions() -> list[str]:
+        return [session["label"] for session in json.loads(t.run("rex", "ls", "--json"))["sessions"]]
+
+    def wait_for_sessions(what: str, expected: list[str]) -> None:
+        deadline = time.monotonic() + 5
+        while sessions() != expected:
+            assert time.monotonic() < deadline, f"{what}: {sessions()}"
+            time.sleep(0.05)
+        print(f"ok    {what}")
+
+    def launch() -> None:
+        t.keys("M-i")
+        t.expect("the launch menu opens", r"┌ Launch agent ┐")
+        t.keys("1")
+
+    wait_for_sessions("the agents' session ends with its last agent", ["work"])
+    t.run("rex", "new", "agent-pi-9", "--", "sleep", "1")
+    wait_for_sessions("also when it isn't shown", ["work"])
+    launch()
+    t.expect("an agent opens", r"│ agent-project:0\.1 .* 0 . pi-1 ", line=26)
+    t.keys("C-M-d")
+    t.expect("the popup closes", r"^[^│]*$", line=12)
+    t.keys("cd src", "Enter")
+    t.status("a shell goes deeper into the repository", r" . src ")
+    launch()
+    t.expect("its agents share a session", r"│ agent-project:1\.1 .* 0 . pi-1 .* 1 . pi-2 ", line=26)
+    t.keys("work", "Enter")
+    t.expect("the new one works", r"│working|│work ")
+    t.keys("C-M-d")
+    t.expect("the popup closes", r"^[^│]*$", line=12)
+    t.keys("cd ~/other/project", "Enter")
+    t.expect("a shell goes to another repository", r"other/project")
+    launch()
+    t.expect("which gets its own session", r"│ agent-other/project:0\.1 .* 0 . pi-1 ", line=26)
+    wait_for_sessions("also when it has the same name", ["work", "agent-project", "agent-other/project"])
+    t.keys("M-u")
+    t.expect("the picker names the repositories", r"pi-1 +other/project ")
+    t.keys("pi-2", "Enter")
+    t.expect("and goes from one to the other", r"│ agent-project:1\.1 ", line=26)
+    t.keys("echo", "Enter")
+    t.keys("M-u")
+    t.expect("the picker opens", r"┌ Agent sessions ")
+    t.keys("pi-2", "C-x")
+    t.expect("killing the shown agent", r"0/2")
+    t.close("the picker closes")
+    t.expect("and so did the popup", r"^[^│]*$", line=12)
+    launch()
+    t.expect("a further agent joins its repository", r"│ agent-other/project:1\.1 .* pi-2 ", line=26)
+    t.keys("C-M-d")
+    t.expect("the popup closes", r"^[^│]*$", line=12)
+    t.prefix("s")
+    t.expect("the session list opens", r"work \(attached\) +\d window[\s\S]*agent-other/project +2 windows ")
+    t.keys("agent-other", "C-x")
+    t.status("it asks before killing several agents", r"^kill-session agent-other/project \(2 windows\)\? \(y/n\)")
+    t.keys("n")
+    t.close("the session list closes")
+    t.keys("M-u")
+    t.expect("no keeps them", r"3/3")
+    t.close("the picker closes")
+    t.prefix("s")
+    t.expect("the session list opens again", r"agent-other/project +2 windows ")
+    t.keys("agent-other", "C-x")
+    t.status("it asks again", r"^kill-session agent-other/project \(2 windows\)\? \(y/n\)")
+    t.keys("y")
+    wait_for_sessions("yes kills them, and only them", ["work", "agent-project"])
+    t.close("the session list closes")
+    t.run("rex", "kill", "agent-project")
+    t.keys("cd ~/project; clear", "Enter")
+    t.expect("back to the first repository", r"\A\S*\$ *\n\n")
+
+    t.prefix("?")
+    t.expect("prefix ? lists the keys by subject", r"^ +│ Panes +│")
+    t.keys("/", "zoom", "Enter")
+    t.expect("and searches them", r"│ Panes +│\n.*C-Space z +Zoom pane")
     t.keys("Escape")
+    t.expect("escape ends the search", r"│ / search ")
+    t.close("and then closes the list")
+
 
     t.mouse("<0;3;30M", "<0;3;30m")
     t.expect("clicking the session name lists sessions", r"┌ Sessions ")
@@ -226,6 +323,11 @@ def scenario(t: Harness) -> None:
 
     t.prefix("C")
     t.status("prefix C creates a session", r"^ (?!work)\S+:0\.1 ")
+    t.prefix("s")
+    t.expect("the session list counts windows", r"work +2 windows")
+    t.keys("work")
+    t.expect("and previews a session that is not on screen", r"│ ~/project ")
+    t.close("the session list closes")
     t.keys("exit", "Enter")
     t.status("a session ends with its last pane", r"^ work:1\.1 ")
 
@@ -253,8 +355,21 @@ def scenario(t: Harness) -> None:
 
     t.keys("C-M-d")
     t.expect("C-M-d detaches", r"detached \(from session work\)")
-    sessions = json.loads(t.run("rex", "ls", "--json"))["sessions"]
-    assert [session["label"] for session in sessions] == ["work"], sessions
+    wait_for_sessions("which leaves the session", ["work"])
+    t.end()
+
+    # Earlier versions gave each agent a session, or put them all in one.
+    old = [("agent-pi-1", "project"), ("agent-pi-2", "project/src"), ("agents", "other/project")]
+    for label, directory in old:
+        t.run("rex", "new", label, "--cwd", str(t.home / directory), "--window", "pi-1", "--", "pi")
+    t.start("attach work")
+    t.status("agents of earlier versions move", r"^Moved 3 agents into sessions by repository")
+    wait_for_sessions("to their repository", ["work", "agent-project", "agent-other/project"])
+    t.keys("M-u")
+    t.expect("and keep their names", r"3/3[\s\S]*pi-2 +project ")
+    t.close("the picker closes")
+    t.keys("C-M-d")
+    t.expect("and rex-tui detaches", r"detached \(from session work\)")
 
 
 def start_sshd(t: Harness) -> tuple[subprocess.Popen, int]:
@@ -293,7 +408,7 @@ def start_sshd(t: Harness) -> tuple[subprocess.Popen, int]:
 def remote_scenario(t: Harness, port: int) -> None:
     user = t.run("id", "-un").strip()
     address = f"ssh://{user}@127.0.0.1:{port}"
-    t.run(*t.tmux, "kill-server")
+    t.end()
     t.start(f"new far {address}")
     t.status("ssh:// starts and shows the other server", rf"^ far:0\.1 .* {user}@\S+ ")
     t.keys("echo $HOME", "Enter")
@@ -325,7 +440,7 @@ def remote_scenario(t: Harness, port: int) -> None:
     t.keys("C-M-d")
     t.expect("C-M-d detaches", r"detached \(from session far\)")
     assert not list(t.runtime.glob("rex-tui-*")), "a tunnel was left behind"
-    t.run(*t.tmux, "kill-server")
+    t.end()
     t.start("-S build")
     t.status("a saved name connects", r"^ far:0\.1 ")
 

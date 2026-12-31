@@ -7,8 +7,11 @@ use std::time::Instant;
 use serde_json::Value;
 
 pub const LAUNCHABLE: &[&str] = &["pi", "codex", "claude"];
-/// Sessions with this prefix are managed: they open in a popup.
+/// Sessions with this prefix are managed: they open in a popup. Each repository
+/// has one, such as `agent-rex-tui`, with a window for each of its agents.
 pub const SESSION_PREFIX: &str = "agent-";
+/// A preview of this version put the agents of all repositories in this session.
+pub const OLD_SHARED_SESSION: &str = "agents";
 const WORKING_FRAMES: &[&str] = &["🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -33,11 +36,11 @@ impl State {
 
     pub fn label(self) -> &'static str {
         match self {
-            State::Blocked => "🔴 blocked",
-            State::Done => "🔵 done   ",
-            State::Idle => "🟢 idle   ",
-            State::Working => "🟡 working",
-            State::Unknown => "⚪ unknown",
+            State::Blocked => "blocked",
+            State::Done => "done",
+            State::Idle => "idle",
+            State::Working => "working",
+            State::Unknown => "unknown",
         }
     }
 
@@ -169,11 +172,42 @@ fn known_tool(name: Option<&str>) -> Option<&'static str> {
     LAUNCHABLE.iter().copied().find(|tool| *tool == name)
 }
 
-/// The label for a new managed session: the lowest number no session uses.
-pub fn next_label<'a>(tool: &str, labels: impl Iterator<Item = &'a str> + Clone) -> String {
+/// Whether a session with this label is for agents, which open in a popup.
+pub fn is_managed(label: &str) -> bool {
+    label.starts_with(SESSION_PREFIX)
+}
+
+/// The tool in an agent's name, such as `pi` in `pi-1`.
+pub fn tool_of(name: &str) -> Option<&str> {
+    let (tool, number) = name.split_once('-')?;
+    let is_number = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+    (LAUNCHABLE.contains(&tool) && is_number).then_some(tool)
+}
+
+/// The agent's name, such as `pi-1`, if an earlier version gave it a session.
+pub fn numbered_name(label: &str) -> Option<&str> {
+    let name = label.strip_prefix(SESSION_PREFIX)?;
+    tool_of(name).map(|_| name)
+}
+
+/// Labels for the session of the repository at `root`, the best one first. A
+/// longer one tells repositories with the same name apart.
+pub fn repository_labels(root: &str) -> Vec<String> {
+    let parts: Vec<&str> = root.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        return vec![format!("{SESSION_PREFIX}/")];
+    }
+    (0..parts.len())
+        .rev()
+        .map(|start| format!("{SESSION_PREFIX}{}", parts[start..].join("/")))
+        .collect()
+}
+
+/// The name for a new agent: the lowest number no other has.
+pub fn next_name(tool: &str, names: &[String]) -> String {
     (1..)
-        .map(|number| format!("{SESSION_PREFIX}{tool}-{number}"))
-        .find(|candidate| !labels.clone().any(|label| label == candidate))
+        .map(|number| format!("{tool}-{number}"))
+        .find(|candidate| !names.contains(candidate))
         .unwrap_or_default()
 }
 
@@ -232,8 +266,29 @@ mod tests {
     }
 
     #[test]
-    fn labels_reuse_the_lowest_free_number() {
-        let labels = ["agent-pi-1", "agent-pi-3", "agent-codex-2"];
-        assert_eq!(next_label("pi", labels.iter().copied()), "agent-pi-2");
+    fn names_reuse_the_lowest_free_number() {
+        let names = ["pi-1", "pi-3", "codex-2"].map(String::from);
+        assert_eq!(next_name("pi", &names), "pi-2");
+    }
+
+    #[test]
+    fn repositories_with_the_same_name_get_different_labels() {
+        let labels = repository_labels("/home/me/web");
+        assert_eq!(labels, ["agent-web", "agent-me/web", "agent-home/me/web"]);
+        assert_eq!(repository_labels("/"), ["agent-/"]);
+    }
+
+    #[test]
+    fn only_numbered_agent_sessions_are_moved() {
+        assert_eq!(numbered_name("agent-pi-12"), Some("pi-12"));
+        for label in [
+            "agent-pi-alyn",
+            "agent-pi-",
+            "agent-vim-1",
+            "agents",
+            "pi-1",
+        ] {
+            assert_eq!(numbered_name(label), None, "{label}");
+        }
     }
 }
