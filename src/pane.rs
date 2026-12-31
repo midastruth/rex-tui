@@ -10,11 +10,11 @@ use alacritty_terminal::term::search::RegexSearch;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vi_mode::ViMotion;
-use alacritty_terminal::vte::ansi::Processor;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::task::JoinHandle;
 
 use crate::keys;
+use crate::margins::Emulator;
 use crate::proto::StreamItem;
 
 const HISTORY_LINES: usize = 65_536;
@@ -48,7 +48,7 @@ enum Sync {
 pub struct Pane {
     pub session_id: String,
     pub term: Term<VoidListener>,
-    parser: Processor,
+    emulator: Emulator,
     /// Distinguishes this pane's stream from an earlier one for the same block.
     pub generation: u64,
     pub stream: JoinHandle<()>,
@@ -90,7 +90,7 @@ impl Pane {
         Self {
             session_id,
             term: new_term(80, 24),
-            parser: Processor::new(),
+            emulator: Emulator::default(),
             generation,
             stream,
             requested_size: None,
@@ -115,12 +115,13 @@ impl Pane {
             StreamItem::Output(bytes) => {
                 self.bytes += bytes.len() as u64;
                 self.last_output = now;
-                self.parser.advance(&mut self.term, &bytes);
+                self.emulator.advance(&mut self.term, &bytes);
                 self.recover_primary(now);
             }
             StreamItem::Resize { columns, rows } => {
                 if self.size() != (columns, rows) {
                     self.term.resize(TermSize::new(columns, rows));
+                    self.emulator.resized();
                 }
                 // The first size opens the stream. Later ones make the server
                 // rewrap its lines, not always the way this emulator does.
@@ -228,14 +229,14 @@ impl Pane {
     fn install(&mut self, content: &str) {
         let (columns, rows) = self.size();
         self.term = new_term(columns, rows);
-        self.parser = Processor::new();
-        self.parser.advance(&mut self.term, content.as_bytes());
+        self.emulator = Emulator::default();
+        self.emulator.advance(&mut self.term, content.as_bytes());
         self.primary_unknown = self.term.mode().contains(TermMode::ALT_SCREEN);
     }
 
     /// When the app should next call `poll_sync` or `end_overdue_update`.
     pub fn next_deadline(&self) -> Option<Instant> {
-        let update = self.parser.sync_timeout().sync_timeout();
+        let update = self.emulator.update_deadline();
         let sync = match &self.sync {
             Sync::Wanted { not_before, .. } => Some((self.last_output + QUIET).max(*not_before)),
             Sync::Settling { since, .. } => Some(*since + QUIET),
@@ -248,12 +249,11 @@ impl Pane {
     /// Show a synchronized update that its program never ended.
     pub fn end_overdue_update(&mut self, now: Instant) {
         if self
-            .parser
-            .sync_timeout()
-            .sync_timeout()
+            .emulator
+            .update_deadline()
             .is_some_and(|deadline| deadline <= now)
         {
-            self.parser.stop_sync(&mut self.term);
+            self.emulator.stop_update(&mut self.term);
         }
     }
 
@@ -515,8 +515,7 @@ fn new_term(columns: usize, rows: usize) -> Term<VoidListener> {
 /// A terminal holding a snapshot, for previews.
 pub fn preview_term(content: &str, columns: usize, rows: usize) -> Term<VoidListener> {
     let mut term = new_term(columns.max(1), rows.max(1));
-    Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new()
-        .advance(&mut term, content.as_bytes());
+    Emulator::default().advance(&mut term, content.as_bytes());
     term
 }
 
