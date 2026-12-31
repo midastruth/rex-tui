@@ -2,6 +2,7 @@ mod agents;
 mod app;
 mod keys;
 mod layout;
+mod margins;
 mod overlay;
 mod pane;
 mod proto;

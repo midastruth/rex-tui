@@ -122,6 +122,10 @@ def scenario(t: Harness) -> None:
     t.expect("v, y and prefix ] copy and paste", r"\$ 42 +│")
     t.keys("C-c")
 
+    # Neovim scrolls one of two windows this way, relying on Rex's terminfo.
+    t.keys("clear; printf 'one|1\\ntwo|2\\nend|3\\n\\033[?69h\\033[5;9s\\033[1;3r\\033[S\\033[r\\033[?69l\\033[5H'", "Enter")
+    t.expect("scrolling between margins leaves the text beside them", r"^one\|2 .*\ntwo\|3 .*\nend\| ")
+
     t.prefix("c")
     t.status("prefix c opens a window", r"^ work:1\.1 ")
     t.prefix("r")
