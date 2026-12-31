@@ -28,7 +28,27 @@ rex-tui keys            # 列出全部快捷键
 ```
 
 Rex server 没运行时会自动启动。退出客户端不会影响会话里的程序。
-远程机器请先 `ssh` 过去,再在那边运行 rex-tui。
+
+### 连接其他机器
+
+和 Rex 客户端一样,直接用 `ssh://` 地址:
+
+```sh
+rex-tui ssh://alice@build.example.com            # 可加端口,如 ssh://alice@build:2222
+rex-tui attach work ssh://alice@build.example.com
+rex hosts add build ssh://alice@build.example.com  # 保存,与其他 Rex 客户端共用
+rex-tui -S build
+```
+
+在界面里按 `前缀 S` 选择主机。也可以直接输入地址连接,或输入 `build ssh://alice@build.example.com`,
+连接的同时保存。连接另一台机器时,当前会话留在屏幕上,连不上也不受影响。
+
+- 对方机器只需要装 Rex,不需要 rex-tui。
+- 使用系统的 `ssh`,密钥、agent 和 `~/.ssh/config` 都有效。必须能免密登录,并且已经确认过主机密钥:
+  rex-tui 不会弹出密码或确认提示。
+- 断线后自动重连,最多尝试 5 分钟。
+- 对方是 Linux 时,在那边运行 `rex server install`,否则退出登录后会话可能被系统结束。
+- 只支持 `ssh://` 和 `unix://` 地址,不支持 Tailscale 等 `https://` 地址。
 
 ## 快捷键
 
@@ -42,19 +62,22 @@ Rex server 没运行时会自动启动。退出客户端不会影响会话里的
 | `前缀 c` / `r`,`Alt-0…9`,`Alt-←→` | 新建 / 重命名 / 切换窗口 |
 | `Alt-Shift-←→` | 移动窗口 |
 | `前缀 C` / `R` / `X`,`Alt-↑↓` | 新建 / 重命名 / 关闭 / 切换会话 |
+| `前缀 S` | 选择或添加 Rex 主机 |
 | `前缀 [` | 复制模式(vi 键位,`v` 选择,`y` 复制) |
 | `前缀 g` / `v` / `V` / `a` | hunk diff / nvim / fzf 找文件 / Pi 弹窗 |
 | `Ctrl-Alt-u` / `Ctrl-Alt-y` | Agent 选择器 / 启动 agent |
 | `Ctrl-Alt-d` | 退出客户端,或关闭弹窗 |
 
-鼠标可以切换窗格和窗口、拖动边框、滚动、选中复制,状态栏右侧的图标也能点。
+鼠标可以切换窗格和窗口、拖动边框、滚动、选中复制。状态栏左侧点会话名打开会话列表,点用户名打开主机列表,
+右键点会话名可以新建、重命名或关闭会话,右侧的图标也能点。在列表里点一下选中并预览,再点一下打开;点列表外面关闭。
 
 `hunk`、`nvim`、`fzf`、`bat`、`pi`、`xdg-open`、`wl-copy` 需要自行安装,缺少时只影响对应的键。
 
 ## 与 tmux 配置的不同
 
 - `前缀 q` 重新加载的是 Rex 的配置。rex-tui 的键位写在 `src/keys.rs`,改完需要重新编译。
-- 多了 `前缀 U`,恢复刚刚关闭的窗格或窗口。
+- 多了 `前缀 U`(恢复刚刚关闭的窗格或窗口)和 `前缀 S`(选择主机)。
+- 连接其他机器时,`前缀 o` 不可用,因为本机的文件管理器看不到那边的目录。
 - 窗口没有改过名时,标签显示当前目录。
 - Agent 状态只来自程序通过 OSC 7501 上报的信息,没有上报的显示 `unknown`。
   tmux-argos 的屏幕内容识别和选择器里的历史会话(`Tab`)没有移植。
@@ -66,5 +89,5 @@ Rex server 没运行时会自动启动。退出客户端不会影响会话里的
 
 ```sh
 cargo test
-cargo build && python3 tests/e2e.py   # 需要 rex 和 tmux,使用独立的 HOME,不碰现有会话
+cargo build && python3 tests/e2e.py   # 需要 rex 和 tmux(有 sshd 时也测远程),使用独立的 HOME,不碰现有会话
 ```

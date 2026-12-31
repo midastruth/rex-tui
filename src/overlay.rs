@@ -4,7 +4,8 @@ use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::term::Term;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::keys;
+use crate::keys::{self, Action};
+use crate::server::Server;
 
 pub struct Prompt {
     pub label: String,
@@ -108,6 +109,20 @@ pub enum ConfirmAction {
     },
 }
 
+/// What a right click on the session name offers. The letters are the ones the
+/// same actions have after the prefix.
+pub const SESSION_MENU: [(&str, char, Action); 3] = [
+    ("New session", 'C', Action::NewSession),
+    ("Rename session", 'R', Action::RenameSession),
+    ("Kill session", 'X', Action::KillSession),
+];
+
+pub struct SessionMenu {
+    pub selected: usize,
+    /// The column that was clicked.
+    pub column: u16,
+}
+
 pub struct LaunchMenu {
     pub selected: usize,
 }
@@ -117,6 +132,7 @@ pub enum PickerKind {
     Agents,
     Sessions,
     Windows,
+    Servers,
 }
 
 #[derive(Clone)]
@@ -129,6 +145,14 @@ pub struct PickerRow {
     pub killable: bool,
     /// Bulk kill leaves working and blocked agents alone.
     pub protected: bool,
+    pub server: Option<ServerRow>,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ServerRow {
+    pub server: Server,
+    /// Save it under this name and address before connecting.
+    pub save: Option<(String, String)>,
 }
 
 pub struct Picker {
@@ -182,6 +206,7 @@ impl Picker {
                 row.session_id.clone(),
                 row.window_id.clone(),
                 row.block_id.clone(),
+                row.server.clone(),
             )
         };
         let selected = self.current().map(target);
@@ -196,6 +221,7 @@ impl Picker {
 
 pub enum Overlay {
     LaunchMenu(LaunchMenu),
+    SessionMenu(SessionMenu),
     Picker(Box<Picker>),
     Help { scroll: usize },
 }
@@ -212,6 +238,7 @@ mod tests {
             block_id: None,
             killable: true,
             protected: false,
+            server: None,
         }
     }
 
