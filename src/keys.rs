@@ -259,7 +259,7 @@ pub const BINDINGS: &[Binding] = &[
     prefix("a", PiPopup, "Open Pi (Alyn) popup"),
     // tmux-argos
     prefix("u", AgentPicker, "Open agent picker"),
-    prefix("y", AgentLauncher, "Launch an agent"),
+    prefix("i", AgentLauncher, "Launch an agent"),
     root("M-u", AgentPicker, "Open agent picker"),
     root("M-i", AgentLauncher, "Launch an agent"),
 ];
