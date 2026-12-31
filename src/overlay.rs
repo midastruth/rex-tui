@@ -227,6 +227,15 @@ impl Picker {
         self.matches().get(self.selected).copied()
     }
 
+    /// The name for a new session: what was typed, if no session matches it.
+    pub fn new_session(&self) -> Option<String> {
+        let query: String = self.query.text.iter().collect();
+        let name = query.trim();
+        let is_new =
+            self.kind == PickerKind::Sessions && !name.is_empty() && self.matches().is_empty();
+        is_new.then(|| name.to_string())
+    }
+
     pub fn step(&mut self, by: isize) {
         let count = self.matches().len() as isize;
         if count > 0 {
@@ -328,6 +337,20 @@ mod tests {
         picker.query.insert("detail");
         picker.set_rows(vec![row("a")]);
         assert!(picker.current().is_none());
+    }
+
+    #[test]
+    fn a_name_that_matches_no_session_is_a_new_one() {
+        let mut picker = Picker::new(PickerKind::Sessions);
+        picker.set_rows(vec![row("work")]);
+        picker.query.insert("  ");
+        assert_eq!(picker.new_session(), None);
+        picker.query.insert("WOR");
+        assert_eq!(picker.new_session(), None);
+        picker.query.insert("ld map ");
+        assert_eq!(picker.new_session().as_deref(), Some("WORld map"));
+        picker.kind = PickerKind::Windows;
+        assert_eq!(picker.new_session(), None);
     }
 
     #[test]

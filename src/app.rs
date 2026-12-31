@@ -2683,6 +2683,15 @@ impl App {
         let Some(Overlay::Picker(picker)) = &self.overlay else {
             return;
         };
+        if let Some(name) = picker.new_session() {
+            self.overlay = None;
+            self.dirty = true;
+            if self.views.len() > 1 {
+                self.close_popup();
+            }
+            self.create_session(Some(name), None, None, None);
+            return;
+        }
         let Some(row) = picker.current().cloned() else {
             return;
         };
