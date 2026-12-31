@@ -129,5 +129,5 @@ cargo test
 cargo build && python3 tests/e2e.py   # 需要 rex 和 tmux(有 sshd 时也测远程),使用独立的 HOME 和 XDG_RUNTIME_DIR,不碰现有会话
 ```
 
-发布新版本:改 `Cargo.toml` 里的版本号并合并到 `main`,再推送同名标签(如 `v0.1.0`)。
-GitHub Actions 会构建并发布到 Releases。
+发布新版本:在 PR 里改 `Cargo.toml` 的版本号(并运行 `cargo build` 更新 `Cargo.lock`),合并到 `main` 后,
+GitHub Actions 会自动打标签、构建并发布到 Releases。没改版本号的合并不会发布。

@@ -1,17 +1,50 @@
-# Builds the Linux binaries. A pull request only builds and tests them;
-# a tag such as v0.1.0 publishes them as a GitHub release.
+# Builds the Linux binaries. A pull request only builds and tests them. A push
+# to main publishes them, with a new tag, if the version in Cargo.toml has no
+# release yet.
 name: release
 
 on:
   pull_request:
   push:
-    tags: ["v*"]
+    branches: [main]
 
 permissions:
   contents: read
 
+# Two merges in a row must not publish the same version at once.
+concurrency:
+  group: release-${{ github.ref }}
+
 jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.version.outputs.publish }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          tag=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          publish=false
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            # A release made by hand has no files until they are added here.
+            published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+              --jq '.[] | select(any(.assets[]; .name == "SHA256SUMS")) | .tag_name')
+            grep -qxF "$tag" <<<"$published" || publish=true
+          fi
+          echo "$tag, publish: $publish"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
+    if: github.event_name == 'pull_request' || needs.version.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -22,14 +55,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Check that the tag matches Cargo.toml
-        if: github.ref_type == 'tag'
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml has version $version"
-            exit 1
-          fi
       - run: rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
       - run: cargo +stable test --locked
       - name: Build
@@ -50,8 +75,8 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.ref_type == 'tag'
-    needs: build
+    needs: [version, build]
+    if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -59,6 +84,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.version.outputs.tag }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -66,9 +92,8 @@ jobs:
           path: dist
       - name: Publish
         run: |
-          # The release exists already when the tag was made on the releases page.
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "$TAG" --generate-notes
           fi
