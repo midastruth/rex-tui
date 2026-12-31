@@ -91,7 +91,8 @@ rex-tui -S build
 - Agent 状态只来自程序通过 OSC 7501 上报的信息,没有上报的显示 `unknown`。
   tmux-argos 的屏幕内容识别和选择器里的历史会话(`Tab`)没有移植。
 - 命令启动后 250 毫秒内就失败时,窗格会留着显示错误,这是 Rex 的默认行为。
-- 波浪下划线显示为普通下划线。
+- 图片(Kitty 图片协议,如 `kitten icat`、yazi)需要外层终端支持 Unicode 占位符,例如 Kitty 和 Ghostty;
+  其他终端里图片区域留空。连接会话之前就已显示的图片不会出现,需要程序重新输出。
 - `Alt-Shift-Enter` 需要终端支持 kitty 键盘协议。
 
 ## 开发

@@ -281,7 +281,12 @@ fn leading_modes(text: &str) -> &str {
 #[derive(Debug, PartialEq)]
 pub enum StreamItem {
     Output(Vec<u8>),
-    Resize { columns: usize, rows: usize },
+    Resize {
+        columns: usize,
+        rows: usize,
+        /// A cell's width and height in pixels, if known.
+        cell: Option<(u16, u16)>,
+    },
 }
 
 /// Splits a terminal stream into program output and Rex's own messages, which
@@ -327,7 +332,16 @@ impl StreamParser {
                 let size = |name: &str| message[name].as_u64().unwrap_or(0) as usize;
                 let (columns, rows) = (size("cols"), size("rows"));
                 if columns > 0 && rows > 0 {
-                    items.push(StreamItem::Resize { columns, rows });
+                    let pixels = |name: &str| {
+                        let size = u16::try_from(message[name].as_u64()?).ok()?;
+                        (size > 0).then_some(size)
+                    };
+                    let cell = pixels("cell_width_px").zip(pixels("cell_height_px"));
+                    items.push(StreamItem::Resize {
+                        columns,
+                        rows,
+                        cell,
+                    });
                 }
             }
         }
@@ -370,7 +384,7 @@ mod tests {
         let (mut sizes, mut output) = (Vec::new(), Vec::new());
         for item in items {
             match item {
-                StreamItem::Resize { columns, rows } => sizes.push((columns, rows)),
+                StreamItem::Resize { columns, rows, .. } => sizes.push((columns, rows)),
                 StreamItem::Output(bytes) => output.extend(bytes),
             }
         }

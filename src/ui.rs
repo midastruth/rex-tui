@@ -2,20 +2,25 @@
 //! omarchy-tmux-config, using the terminal's own 16 colours, so an Omarchy theme
 //! change applies here too.
 
+use std::collections::BTreeSet;
+use std::num::NonZeroU16;
+
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Term, TermMode, point_to_viewport};
 use alacritty_terminal::vte::ansi::{Color as TermColor, CursorShape, NamedColor};
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
 use crate::agents::{LAUNCHABLE, SESSION_PREFIX};
 use crate::app::{App, Hit, ViewState};
+use crate::graphics::{Graphics, PLACEHOLDER, Part, PlaceholderReader};
 use crate::keys::{BINDINGS, COPY_MODE_HELP, PREFIX};
 use crate::layout::{PlacedLayer, centered, inner};
+use crate::outer::underline;
 use crate::overlay::{Overlay, Picker, PickerKind, SESSION_MENU, SessionMenu};
 use crate::pane::Pane;
 
@@ -50,12 +55,15 @@ fn popup_style() -> Style {
 pub struct Drawn {
     pub cursor: Option<(Position, CursorShape)>,
     pub hits: Vec<(Rect, Hit)>,
+    /// The blocks and placements of the images on the screen.
+    pub images: BTreeSet<(String, u32)>,
 }
 
 pub fn draw(app: &App, buffer: &mut Buffer) -> Drawn {
     let mut drawn = Drawn {
         cursor: None,
         hits: Vec::new(),
+        images: BTreeSet::new(),
     };
     let last = app.views.len().saturating_sub(1);
     for (index, view) in app.views.iter().enumerate() {
@@ -66,7 +74,7 @@ pub fn draw(app: &App, buffer: &mut Buffer) -> Drawn {
             }
             None => Style::new().fg(Color::Reset).bg(Color::Reset),
         };
-        let cursor = draw_session(app, view, base, buffer);
+        let cursor = draw_session(app, view, base, buffer, &mut drawn.images);
         if index == last {
             drawn.cursor = cursor;
             drawn.hits.clear();
@@ -121,6 +129,7 @@ fn draw_session(
     view: &ViewState,
     base: Style,
     buffer: &mut Buffer,
+    images: &mut BTreeSet<(String, u32)>,
 ) -> Option<(Position, CursorShape)> {
     let focused = view.session.focused_block();
     let mut cursor = None;
@@ -140,7 +149,11 @@ fn draw_session(
             let Some(pane) = app.panes.get(block) else {
                 continue;
             };
-            let pane_cursor = draw_pane(pane, *area, base, buffer);
+            let mut keys = BTreeSet::new();
+            let shows_images = app.outer.shows_images;
+            let pane_cursor =
+                draw_pane(pane, *area, base, buffer, shows_images.then_some(&mut keys));
+            images.extend(keys.into_iter().map(|key| (block.clone(), key)));
             if focused == Some(block) {
                 cursor = pane_cursor;
             }
@@ -155,6 +168,7 @@ fn draw_pane(
     area: Rect,
     base: Style,
     buffer: &mut Buffer,
+    images: Option<&mut BTreeSet<u32>>,
 ) -> Option<(Position, CursorShape)> {
     // Another client can own the block and make it taller than this pane. Then
     // follow the cursor, so that typing stays in view.
@@ -164,7 +178,8 @@ fn draw_pane(
     } else {
         below as usize
     };
-    let cursor = draw_term(&pane.term, area, skip_rows, base, buffer);
+    let images = images.map(|keys| (pane.graphics(), keys));
+    let cursor = draw_term(&pane.term, area, skip_rows, base, buffer, images);
     if pane.in_copy_mode() {
         let (offset, total) = pane.copy_position();
         let text = format!("[{offset}/{total}]");
@@ -183,14 +198,17 @@ fn draw_pane(
     cursor
 }
 
-/// Draw a terminal's visible lines, leaving out the first `skip_rows`.
+/// Draw a terminal's visible lines, leaving out the first `skip_rows`. Images are
+/// drawn if there is a set to put their keys in.
 fn draw_term(
     term: &Term<VoidListener>,
     area: Rect,
     skip_rows: usize,
     base: Style,
     buffer: &mut Buffer,
+    mut images: Option<(&Graphics, &mut BTreeSet<u32>)>,
 ) -> Option<(Position, CursorShape)> {
+    let mut placeholders = PlaceholderReader::default();
     let content = term.renderable_content();
     let offset = content.display_offset;
     let selection = content.selection;
@@ -201,7 +219,19 @@ fn draw_term(
     };
     for indexed in content.display_iter {
         let (point, cell) = (indexed.point, indexed.cell);
-        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+        let is_placeholder = cell.c == PLACEHOLDER;
+        let part = images.as_mut().and_then(|(graphics, keys)| {
+            let part = if is_placeholder {
+                let at = (point.line.0 as usize, point.column.0);
+                placeholders.read(graphics, cell, at)
+            } else {
+                Part::of(cell).filter(|part| graphics.has(part.key))
+            }?;
+            let symbol = part.symbol()?;
+            keys.insert(part.key);
+            Some((part, symbol))
+        });
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) && part.is_none() {
             continue;
         }
         let row = (point.line.0 + offset as i32) as usize;
@@ -220,7 +250,6 @@ fn draw_term(
             (Flags::DIM, Modifier::DIM),
             (Flags::ITALIC, Modifier::ITALIC),
             (Flags::INVERSE, Modifier::REVERSED),
-            (Flags::ALL_UNDERLINES, Modifier::UNDERLINED),
             (Flags::STRIKEOUT, Modifier::CROSSED_OUT),
             (Flags::HIDDEN, Modifier::HIDDEN),
         ] {
@@ -228,13 +257,26 @@ fn draw_term(
                 cell_style = cell_style.add_modifier(modifier);
             }
         }
+        cell_style = cell_style.add_modifier(underline(cell.flags));
+        if let Some(color) = cell.underline_color().and_then(convert_color) {
+            cell_style = cell_style.underline_color(color);
+        }
         if selection.is_some_and(|range| range.contains(point)) {
             cell_style = highlight();
         }
         let wide = cell.flags.contains(Flags::WIDE_CHAR);
         let target = &mut buffer[position];
+        if let Some((part, symbol)) = part {
+            let (red, green, blue) = part.color();
+            let background = cell_style.bg.unwrap_or(Color::Reset);
+            target
+                .set_symbol(&symbol)
+                .set_style(style(Color::Rgb(red, green, blue), background))
+                .set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::MIN));
+            continue;
+        }
         target.set_style(cell_style);
-        if wide && position.x + 1 >= area.right() || cell.c.is_control() {
+        if is_placeholder || wide && position.x + 1 >= area.right() || cell.c.is_control() {
             target.set_symbol(" ");
             continue;
         }
@@ -243,11 +285,22 @@ fn draw_term(
                 target.set_char(cell.c);
             }
             Some(combining) => {
-                let symbol: String = std::iter::once(cell.c)
+                let mut symbol: String = std::iter::once(cell.c)
                     .chain(combining.iter().copied())
                     .collect();
+                if !wide {
+                    // Without clusters Rex keeps these apart; the outer terminal
+                    // would show a wide emoji, or join it to the next one.
+                    symbol.retain(|c| !matches!(c, '\u{fe0f}' | '\u{200d}'));
+                }
                 target.set_symbol(&symbol);
             }
+        }
+        let columns = 1 + u16::from(wide);
+        if target.symbol().width() != usize::from(columns) {
+            // Rex decides how much room the text has, not ratatui.
+            let columns = NonZeroU16::new(columns).unwrap_or(NonZeroU16::MIN);
+            target.set_diff_option(CellDiffOption::ForcedWidth(columns));
         }
         if wide {
             buffer[(position.x + 1, position.y)].reset();
@@ -717,7 +770,7 @@ fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Dra
         // Show the part of the screen that is in use, from the bottom up.
         let used = term.grid().cursor.point.line.0.max(last_used_row(term)) as usize + 1;
         let skip = used.saturating_sub(usize::from(screen.height));
-        draw_term(term, screen, skip, popup_style(), buffer);
+        draw_term(term, screen, skip, popup_style(), buffer, None);
     }
 }
 

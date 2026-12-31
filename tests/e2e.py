@@ -65,8 +65,8 @@ class Harness:
         for report in reports:
             self.run(*self.tmux, "send-keys", "-l", f"\x1b[{report}")
 
-    def screen(self) -> list[str]:
-        return self.run(*self.tmux, "capture-pane", "-p").split("\n")
+    def screen(self, *options: str) -> list[str]:
+        return self.run(*self.tmux, "capture-pane", "-p", *options).split("\n")
 
     def expect(self, what: str, pattern: str, line: int | None = None) -> None:
         deadline = time.monotonic() + 5
@@ -125,6 +125,20 @@ def scenario(t: Harness) -> None:
     # Neovim scrolls one of two windows this way, relying on Rex's terminfo.
     t.keys("clear; printf 'one|1\\ntwo|2\\nend|3\\n\\033[?69h\\033[5;9s\\033[1;3r\\033[S\\033[r\\033[?69l\\033[5H'", "Enter")
     t.expect("scrolling between margins leaves the text beside them", r"^one\|2 .*\ntwo\|3 .*\nend\| ")
+
+    t.keys("clear; printf '\\033[4:3m\\033[58:2::255:80:80mcurly\\033[0m\\n'", "Enter")
+    t.expect("text with an undercurl shows", r"^curly ")
+    line = next(line for line in t.screen("-e") if "curly" in line)
+    assert "4:3" in line and re.search(r"58[:;]2[:;]+255[:;]80[:;]80", line), repr(line)
+    print("ok    its kind and colour are kept")
+    t.keys("clear; printf '⚠️|\\n👨‍💻|\\n\\033[2;5Hx\\n'", "Enter")
+    t.expect("text after an emoji is in Rex's column", r"^⚠\ufe0f? ?\|.*\n👨\S*\| x")
+    # Newer versions of tmux, like Kitty, erase an emoji when half of it is.
+    t.keys("clear; echo hello; sleep 0.3; printf '\\033[1;1H⚠️|\\n'", "Enter")
+    t.expect("an emoji can replace other text", r"^⚠\ufe0f? ?\|lo ")
+    # tmux does not show images, but the text around one must be in place.
+    t.keys("clear; printf 'a\\033_Ga=T,f=24,s=1,v=1,c=3,r=2,q=2;AAAA\\033\\\\b\\n'", "Enter")
+    t.expect("an image moves the text after it", r"^a +│.*\n    b +│")
 
     t.prefix("c")
     t.status("prefix c opens a window", r"^ work:1\.1 ")

@@ -1,14 +1,18 @@
 mod agents;
 mod app;
+mod clusters;
+mod graphics;
 mod keys;
 mod layout;
 mod margins;
+mod outer;
 mod overlay;
 mod pane;
 mod proto;
 mod server;
 mod ui;
 
+use std::collections::{BTreeSet, HashSet};
 use std::io::{Write, stdout};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -29,11 +33,12 @@ use crossterm::terminal::{
 use crossterm::{execute, terminal};
 use futures_util::StreamExt;
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use tokio::sync::mpsc;
 
-use crate::app::{App, Message, Opened, Output, list_sessions};
+use crate::app::{App, Message, Opened, OuterTerminal, Output, cell_size, list_sessions};
+use crate::graphics::Uploads;
+use crate::outer::Outer;
 use crate::server::Server;
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(8);
@@ -157,26 +162,36 @@ async fn run() -> Result<()> {
     let mut area = Rect::new(0, 0, width, height);
     let farewell = {
         let _screen = Screen::enter()?;
-        let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+        let mut outer = OuterTerminal {
+            shows_images: graphics::supported(),
+            cell: cell_size(),
+        };
+        let mut uploads = Uploads::default();
+        let mut terminal = Terminal::new(Outer::new(stdout()))?;
         let mut input = EventStream::new();
         // Each server gets a fresh state, so nothing of the last one is left.
         loop {
             let session_id = opened.session_id.clone();
             let (output, output_receiver) = mpsc::channel(64);
-            let (mut app, messages) = App::new(opened, output, area);
+            let (mut app, messages) = App::new(opened, output, area, outer);
             app.start(&session_id).await?;
             let end = event_loop(
                 &mut app,
                 &mut terminal,
+                &mut uploads,
                 &mut input,
                 messages,
                 output_receiver,
             )
             .await?;
             area = app.area;
+            outer = app.outer;
             app.close().await;
             match end {
-                End::Exit(farewell) => break farewell,
+                End::Exit(farewell) => {
+                    uploads.keep(&mut stdout(), &HashSet::new())?;
+                    break farewell;
+                }
                 End::Switch(next) => opened = *next,
             }
         }
@@ -193,7 +208,8 @@ enum End {
 
 async fn event_loop(
     app: &mut App,
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    terminal: &mut Terminal<Outer<std::io::Stdout>>,
+    uploads: &mut Uploads,
     input: &mut EventStream,
     mut messages: mpsc::UnboundedReceiver<Message>,
     mut output: mpsc::Receiver<Output>,
@@ -212,7 +228,7 @@ async fn event_loop(
         if app.dirty && last_frame.elapsed() >= FRAME_INTERVAL {
             app.dirty = false;
             last_frame = Instant::now();
-            draw(app, terminal, &mut cursor_shape)?;
+            draw(app, terminal, uploads, &mut cursor_shape)?;
         }
         let mut deadline = app.next_deadline();
         if app.dirty {
@@ -236,7 +252,8 @@ async fn event_loop(
 
 fn draw(
     app: &mut App,
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    terminal: &mut Terminal<Outer<std::io::Stdout>>,
+    uploads: &mut Uploads,
     cursor_shape: &mut CursorShape,
 ) -> Result<()> {
     let mut drawn = None;
@@ -250,6 +267,7 @@ fn draw(
         drawn = Some(result);
     })?;
     if let Some(drawn) = drawn {
+        show_images(app, uploads, &drawn.images)?;
         app.hits = drawn.hits;
         if let Some((_, shape)) = drawn.cursor
             && shape != *cursor_shape
@@ -266,6 +284,23 @@ fn draw(
         }
     }
     execute!(stdout(), terminal::EndSynchronizedUpdate)?;
+    Ok(())
+}
+
+/// Give the outer terminal the pictures that the frame refers to, and take away
+/// the ones that no pane has any more.
+fn show_images(app: &App, uploads: &mut Uploads, shown: &BTreeSet<(String, u32)>) -> Result<()> {
+    if shown.is_empty() && uploads.is_empty() {
+        return Ok(());
+    }
+    let mut out = stdout().lock();
+    for (block, key) in shown {
+        if let Some(pane) = app.panes.get(block) {
+            uploads.show(&mut out, pane.graphics(), *key)?;
+        }
+    }
+    let alive = app.panes.values().flat_map(|pane| pane.graphics().keys());
+    uploads.keep(&mut out, &alive.collect())?;
     Ok(())
 }
 

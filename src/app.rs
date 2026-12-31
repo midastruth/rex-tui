@@ -149,6 +149,7 @@ pub struct App {
     messages: mpsc::UnboundedSender<Message>,
     output: mpsc::Sender<Output>,
     pub area: Rect,
+    pub outer: OuterTerminal,
     pub views: Vec<ViewState>,
     pub panes: HashMap<String, Pane>,
     pub agents: Agents,
@@ -183,6 +184,7 @@ impl App {
         opened: Opened,
         output: mpsc::Sender<Output>,
         area: Rect,
+        outer: OuterTerminal,
     ) -> (Self, mpsc::UnboundedReceiver<Message>) {
         let now = Instant::now();
         let app = Self {
@@ -194,6 +196,7 @@ impl App {
             messages: opened.messages,
             output,
             area,
+            outer,
             views: Vec::new(),
             panes: HashMap::new(),
             agents: Agents::default(),
@@ -522,12 +525,17 @@ impl App {
         let Some(pane) = self.panes.get_mut(block_id) else {
             return;
         };
-        let size = (area.width, area.height);
+        let size = ((area.width, area.height), self.outer.cell);
         if area.is_empty() || pane.requested_size == Some(size) {
             return;
         }
         pane.requested_size = Some(size);
-        let args = json!({"columns": size.0, "rows": size.1});
+        let mut args = json!({"columns": area.width, "rows": area.height});
+        // Programs that show images need to know this.
+        if let Some((width, height)) = self.outer.cell {
+            args["cell_width_px"] = width.into();
+            args["cell_height_px"] = height.into();
+        }
         drop(
             self.connection
                 .terminal_call(session_id, block_id, "resize", args),
@@ -1064,6 +1072,7 @@ impl App {
             Event::Paste(text) => self.handle_paste(&text),
             Event::Resize(width, height) => {
                 self.area = Rect::new(0, 0, width, height);
+                self.outer.cell = cell_size();
                 self.claim_all();
                 self.arrange();
             }
@@ -2705,6 +2714,21 @@ fn osc52(text: &str) -> String {
 }
 
 /// Send a sequence to the outer terminal, between frames.
+/// What the terminal that rex-tui runs in can do.
+#[derive(Clone, Copy)]
+pub struct OuterTerminal {
+    pub shows_images: bool,
+    /// A cell's width and height in pixels, if it says.
+    pub cell: Option<(u16, u16)>,
+}
+
+pub fn cell_size() -> Option<(u16, u16)> {
+    let window = crossterm::terminal::window_size().ok()?;
+    let width = window.width.checked_div(window.columns)?;
+    let height = window.height.checked_div(window.rows)?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 fn write_terminal(sequence: &str) {
     let mut stdout = std::io::stdout();
     let _ = stdout.write_all(sequence.as_bytes());
