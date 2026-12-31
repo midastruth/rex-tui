@@ -60,6 +60,14 @@ class Harness:
         for option in (["-g", "status", "off"], ["-s", "escape-time", "0"], ["-g", "prefix", "None"]):
             self.run(*self.tmux, "set-option", *option)
 
+    def end(self) -> None:
+        """Stop tmux, and wait, as a client that comes too early would reach the server that is leaving."""
+        server = int(self.run(*self.tmux, "display-message", "-p", "#{pid}"))
+        self.run(*self.tmux, "kill-server")
+        deadline = time.monotonic() + 5
+        while Path(f"/proc/{server}").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+
     def keys(self, *keys: str) -> None:
         self.run(*self.tmux, "send-keys", *keys)
 
@@ -84,6 +92,11 @@ class Harness:
             time.sleep(0.03)
         print(f"FAIL  {what}: no match for {pattern!r}\n" + "\n".join(self.screen()))
         sys.exit(1)
+
+    def close(self, what: str) -> None:
+        """Escape from a list or menu. A key sent before it is gone would arrive as Alt and that key."""
+        self.keys("Escape")
+        self.expect(what, r"\A(?![\s\S]*┌ \w)")
 
     def status(self, what: str, pattern: str) -> None:
         self.expect(what, pattern, line=29)
@@ -175,8 +188,7 @@ def scenario(t: Harness) -> None:
         (t.home / directory).mkdir(parents=True)
     t.prefix("y")
     t.expect("prefix y shows the launch menu", r"┌ Launch agent ┐")
-    t.keys("Escape")
-    t.expect("escape closes it", r"^[^┌]*$", line=12)
+    t.close("escape closes it")
     t.keys("M-i")
     t.expect("M-i shows it too", r"┌ Launch agent ┐")
     t.keys("1")
@@ -200,7 +212,7 @@ def scenario(t: Harness) -> None:
     t.expect("an empty list says what to do", r"No agents running\. M-i launches one\.")
     t.keys("M-i")
     t.expect("and M-i does it there too", r"┌ Launch agent ┐")
-    t.keys("Escape")
+    t.close("escape closes the menu")
 
     def sessions() -> list[str]:
         return [session["label"] for session in json.loads(t.run("rex", "ls", "--json"))["sessions"]]
@@ -246,8 +258,8 @@ def scenario(t: Harness) -> None:
     t.expect("the picker opens", r"┌ Agent sessions ")
     t.keys("pi-2", "C-x")
     t.expect("killing the shown agent", r"0/2")
-    t.keys("Escape")
-    t.expect("closes the popup", r"^[^│]*$", line=12)
+    t.close("the picker closes")
+    t.expect("and so did the popup", r"^[^│]*$", line=12)
     launch()
     t.expect("a further agent joins its repository", r"│ agent-other/project:1\.1 .* pi-2 ", line=26)
     t.keys("C-M-d")
@@ -257,18 +269,17 @@ def scenario(t: Harness) -> None:
     t.keys("agent-other", "C-x")
     t.status("it asks before killing several agents", r"^kill-session agent-other/project \(2 windows\)\? \(y/n\)")
     t.keys("n")
-    t.keys("Escape")
+    t.close("the session list closes")
     t.keys("M-u")
     t.expect("no keeps them", r"3/3")
-    t.keys("Escape")
-    t.expect("the picker closes", r"^[^│]*$", line=12)
+    t.close("the picker closes")
     t.prefix("s")
     t.expect("the session list opens again", r"agent-other/project +2 windows ")
     t.keys("agent-other", "C-x")
     t.status("it asks again", r"^kill-session agent-other/project \(2 windows\)\? \(y/n\)")
     t.keys("y")
     wait_for_sessions("yes kills them, and only them", ["work", "agent-project"])
-    t.keys("Escape")
+    t.close("the session list closes")
     t.run("rex", "kill", "agent-project")
     t.keys("cd ~/project; clear", "Enter")
     t.expect("back to the first repository", r"\A\S*\$ *\n\n")
@@ -276,11 +287,10 @@ def scenario(t: Harness) -> None:
     t.prefix("?")
     t.expect("prefix ? lists the keys by subject", r"^ +│ Panes +│")
     t.keys("/", "zoom", "Enter")
-    t.expect("and searches them", r"C-Space z +Zoom pane")
+    t.expect("and searches them", r"│ Panes +│\n.*C-Space z +Zoom pane")
     t.keys("Escape")
-    t.expect("escape ends the search", r"^ +│ General +│")
-    t.keys("Escape")
-    t.expect("and then closes the list", r"^[^│]*$", line=12)
+    t.expect("escape ends the search", r"│ / search ")
+    t.close("and then closes the list")
 
 
     t.mouse("<0;3;30M", "<0;3;30m")
@@ -317,7 +327,7 @@ def scenario(t: Harness) -> None:
     t.expect("the session list counts windows", r"work +2 windows")
     t.keys("work")
     t.expect("and previews a session that is not on screen", r"│ ~/project ")
-    t.keys("Escape")
+    t.close("the session list closes")
     t.keys("exit", "Enter")
     t.status("a session ends with its last pane", r"^ work:1\.1 ")
 
@@ -346,7 +356,7 @@ def scenario(t: Harness) -> None:
     t.keys("C-M-d")
     t.expect("C-M-d detaches", r"detached \(from session work\)")
     wait_for_sessions("which leaves the session", ["work"])
-    t.run(*t.tmux, "kill-server")
+    t.end()
 
     # Earlier versions gave each agent a session, or put them all in one.
     old = [("agent-pi-1", "project"), ("agent-pi-2", "project/src"), ("agents", "other/project")]
@@ -357,8 +367,7 @@ def scenario(t: Harness) -> None:
     wait_for_sessions("to their repository", ["work", "agent-project", "agent-other/project"])
     t.keys("M-u")
     t.expect("and keep their names", r"3/3[\s\S]*pi-2 +project ")
-    t.keys("Escape")
-    t.expect("the picker closes", r"^[^│]*$", line=12)
+    t.close("the picker closes")
     t.keys("C-M-d")
     t.expect("and rex-tui detaches", r"detached \(from session work\)")
 
@@ -399,7 +408,7 @@ def start_sshd(t: Harness) -> tuple[subprocess.Popen, int]:
 def remote_scenario(t: Harness, port: int) -> None:
     user = t.run("id", "-un").strip()
     address = f"ssh://{user}@127.0.0.1:{port}"
-    t.run(*t.tmux, "kill-server")
+    t.end()
     t.start(f"new far {address}")
     t.status("ssh:// starts and shows the other server", rf"^ far:0\.1 .* {user}@\S+ ")
     t.keys("echo $HOME", "Enter")
@@ -431,7 +440,7 @@ def remote_scenario(t: Harness, port: int) -> None:
     t.keys("C-M-d")
     t.expect("C-M-d detaches", r"detached \(from session far\)")
     assert not list(t.runtime.glob("rex-tui-*")), "a tunnel was left behind"
-    t.run(*t.tmux, "kill-server")
+    t.end()
     t.start("-S build")
     t.status("a saved name connects", r"^ far:0\.1 ")
 
