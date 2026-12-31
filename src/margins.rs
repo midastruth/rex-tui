@@ -554,11 +554,13 @@ impl<T: EventListener> Screen<'_, T> {
         row[Column(column + 1)]
             .flags
             .remove(Flags::WIDE_CHAR_SPACER);
-        let (_, cursor) = self.cursor();
-        if cursor == self.right() || cursor == self.last_column() {
-            self.term.grid_mut().cursor.input_needs_wrap = false;
+        let cursor = &mut self.term.grid_mut().cursor;
+        if cursor.input_needs_wrap {
+            // The cursor is still on the column that just became free.
+            cursor.input_needs_wrap = false;
         } else {
-            self.set_column(cursor - 1);
+            let (_, column) = self.cursor();
+            self.set_column(column - 1);
         }
     }
 }
@@ -1060,6 +1062,11 @@ mod tests {
         ] {
             assert_eq!(screen(&[text])[0], line, "{text:?}");
         }
+        // Near the end of a line, where the cursor may or may not wait to wrap.
+        assert_eq!(screen(&["\x1b[1;5H⌚\u{fe0e}|A"])[..2], ["    ⌚|A", ""]);
+        assert_eq!(screen(&["\x1b[1;6H⌚\u{fe0e}|A"])[..2], ["     ⌚|", "A"]);
+        let output = [SCREEN, "\x1b[?69h\x1b[1;3s\x1b[1;1H⌚\u{fe0e}xy"];
+        assert_eq!(screen(&output)[0], "⌚xy|123");
         // No room for the second column, on the screen or between margins.
         assert_eq!(screen(&["\x1b[1;7H⚠\u{fe0f}a"])[..2], ["", "⚠ a"]);
         let output = [SCREEN, "\x1b[?69h\x1b[5;6s\x1b[1;6H⚠\u{fe0f}"];

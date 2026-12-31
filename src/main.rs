@@ -61,6 +61,9 @@ Options:
   --socket PATH         use the server at this Unix socket
   -h, --help            print this help
   -V, --version         print the version
+
+Environment:
+  REX_TUI_PI_DIR        where the Pi popup starts (default: ~/workspace/alyn)
 ";
 
 enum Request {

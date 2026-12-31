@@ -29,6 +29,10 @@ while read -r line; do
   esac
 done
 """
+FZF = "#!/bin/sh\necho 'a file.txt'\n"
+NVIM = """#!/bin/sh
+echo "nvim in $(basename "$PWD"): $2"; read -r line
+"""
 
 
 class Harness:
@@ -37,10 +41,11 @@ class Harness:
         self.runtime = home / "run"
         self.runtime.mkdir(mode=0o700)
         self.tmux = ["tmux", "-S", str(home / "tmux.sock"), "-f", "/dev/null"]
-        kept = {k: v for k, v in os.environ.items() if not k.startswith(("REX_", "TMUX", "XDG_"))}
+        kept = {k: v for k, v in os.environ.items() if not k.startswith(("REX_", "TMUX", "XDG_", "DBUS_"))}
         self.env = {
             **kept, "HOME": str(home), "USER": "tester", "SHELL": "/bin/bash", "LANG": "C.UTF-8",
-            "TMPDIR": str(self.runtime), "TERM": "xterm-256color", "PATH": f"{home}/bin:{kept['PATH']}",
+            # Without XDG_RUNTIME_DIR, Rex would use /run/user/<uid>: your own server.
+            "TMPDIR": str(self.runtime), "XDG_RUNTIME_DIR": str(self.runtime), "TERM": "xterm-256color", "PATH": f"{home}/bin:{kept['PATH']}",
         }
 
     def run(self, *command: str) -> str:
@@ -154,6 +159,17 @@ def scenario(t: Harness) -> None:
     t.keys("y")
     t.expect("y kills the other panes", r"^[^│]*$", line=3)
 
+    t.prefix("V")
+    t.expect("prefix V opens the chosen file", r"│nvim in project: a file\.txt")
+    t.keys("Enter")
+    t.expect("and closes with the editor", r"\A(?!.*nvim in)[\s\S]*\Z")
+
+    t.prefix("a")
+    t.expect("prefix a starts Pi, without its directory too", r"│ready ")
+    t.keys("C-M-d")
+    t.expect("C-M-d closes the popup", r"^[^│]*$", line=3)
+    t.run("rex", "kill", "agent-pi-alyn")
+
     t.prefix("y")
     t.expect("prefix y shows the launch menu", r"┌ Launch agent ┐")
     t.keys("Escape")
@@ -220,6 +236,21 @@ def scenario(t: Harness) -> None:
     t.keys("echo again-$((1+1))", "Enter")
     t.expect("and takes input", r"^again-2")
 
+    t.keys("pi", "Enter")
+    t.expect("an agent starts", r"^ready")
+    t.keys("work", "Enter")
+    t.status("and works", r"agents 1[🌑-🌘]")
+    t.run("rex", "server", "stop")
+    t.status("the server is lost again", r"connection lost")
+    t.run("rex", "server", "start", "--restore=false")
+    t.status("a server without sessions gets a new one", r"^ (?!work)\S+:0\.1 ")
+    t.status("and the old agents are gone", r"^(?!.*agents \d)")
+    t.keys("echo new-$((1+1))", "Enter")
+    t.expect("and it takes input", r"^new-2")
+    t.prefix("R")
+    t.keys("C-u", "work", "Enter")
+    t.status("it can be renamed", r"^ work:0\.1 ")
+
     t.keys("C-M-d")
     t.expect("C-M-d detaches", r"detached \(from session work\)")
     sessions = json.loads(t.run("rex", "ls", "--json"))["sessions"]
@@ -229,12 +260,14 @@ def scenario(t: Harness) -> None:
 def start_sshd(t: Harness) -> tuple[subprocess.Popen, int]:
     """Serve ssh on localhost, with a second home that has its own Rex server."""
     remote = t.home / "remote"
-    remote.mkdir()
+    (remote / "run").mkdir(parents=True, mode=0o700)
     for key in ("host_key", "user_key"):
         t.run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(t.home / key))
     path = f"{t.home}/bin:{os.environ['PATH']}"
     public = (t.home / "user_key.pub").read_text()
-    (t.home / "authorized").write_text(f'environment="HOME={remote}",environment="PATH={path}" {public}')
+    environment = {"HOME": remote, "PATH": path, "XDG_RUNTIME_DIR": remote / "run"}
+    options = ",".join(f'environment="{name}={value}"' for name, value in environment.items())
+    (t.home / "authorized").write_text(f"{options} {public}")
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -275,7 +308,7 @@ def remote_scenario(t: Harness, port: int) -> None:
     t.prefix("S")
     t.expect("prefix S lists servers", r"this machine")
     t.keys("this", "Enter")
-    t.status("choosing this machine switches to it", r"^ work:1\.1 .* tester ")
+    t.status("choosing this machine switches to it", r"^ work:0\.1 .* tester ")
     t.prefix("S")
     t.expect("the picker opens again", r"┌ Rex servers ")
     t.keys("ssh://127.0.0.1:1", "Enter")
@@ -304,8 +337,9 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="rex-tui-") as directory:
         home = Path(directory)
         (home / "bin").mkdir()
-        (home / "bin/pi").write_text(AGENT)
-        (home / "bin/pi").chmod(0o755)
+        for name, script in {"pi": AGENT, "fzf": FZF, "nvim": NVIM}.items():
+            (home / "bin" / name).write_text(script)
+            (home / "bin" / name).chmod(0o755)
         # A login shell's startup files can reset PATH.
         (home / ".bash_profile").write_text(f"PATH={home}/bin:$PATH\nPS1='$ '\n")
         t = Harness(home)
@@ -320,7 +354,8 @@ def main() -> None:
         finally:
             if sshd:
                 sshd.kill()
-                far = {**t.env, "HOME": str(home / "remote")}
+                remote = home / "remote"
+                far = {**t.env, "HOME": str(remote), "XDG_RUNTIME_DIR": str(remote / "run")}
                 subprocess.run(["rex", "server", "stop"], env=far, capture_output=True)
             subprocess.run([*t.tmux, "kill-server"], env=t.env, capture_output=True)
             subprocess.run(["rex", "server", "stop"], env=t.env, capture_output=True)

@@ -509,11 +509,19 @@ mod tests {
         let bin = home.join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("rex"), "#!/bin/sh\necho \"PATH=$PATH\"\n").unwrap();
+        // The system's own directories may have a real `rex`.
+        let short = home.join("bin");
+        std::fs::create_dir(&short).unwrap();
+        for program in ["sh", "id", "uname"] {
+            let found = ["/bin", "/usr/bin"].map(|directory| Path::new(directory).join(program));
+            let found = found.iter().find(|path| path.exists()).unwrap();
+            std::os::unix::fs::symlink(found, short.join(program)).unwrap();
+        }
         let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         std::fs::set_permissions(bin.join("rex"), executable).unwrap();
         let run = std::process::Command::new("sh")
             .args(["-c", &remote_command(true, false)])
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", &short)
             .env("HOME", &home)
             .output()
             .unwrap();

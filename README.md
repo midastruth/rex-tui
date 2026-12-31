@@ -81,10 +81,14 @@ rex-tui -S build
 
 `hunk`、`nvim`、`fzf`、`bat`、`pi`、`xdg-open`、`wl-copy` 需要自行安装,缺少时只影响对应的键。
 
+`前缀 V` 选中文件后按回车,会在同一个浮层里用 nvim 打开。`前缀 a` 在 `~/workspace/alyn` 启动 Pi,
+目录不存在时用当前窗格的目录。用环境变量 `REX_TUI_PI_DIR` 可以换成别的目录(连接其他机器时是那边的目录)。
+
 ## 与 tmux 配置的不同
 
 - `前缀 q` 重新加载的是 Rex 的配置。rex-tui 的键位写在 `src/keys.rs`,改完需要重新编译。
 - Agent 选择器和启动 agent 的免前缀键是 `Alt-u` 和 `Alt-i`,不是 tmux 配置里的 `Ctrl-Alt-u` 和 `Ctrl-Alt-y`。
+- `前缀 V` 选中文件后会打开它,tmux 配置里只是关闭浮层。
 - 多了 `前缀 U`(恢复刚刚关闭的窗格或窗口)和 `前缀 S`(选择主机)。
 - 连接其他机器时,`前缀 o` 不可用,因为本机的文件管理器看不到那边的目录。
 - 窗口没有改过名时,标签显示当前目录。
@@ -99,7 +103,7 @@ rex-tui -S build
 
 ```sh
 cargo test
-cargo build && python3 tests/e2e.py   # 需要 rex 和 tmux(有 sshd 时也测远程),使用独立的 HOME,不碰现有会话
+cargo build && python3 tests/e2e.py   # 需要 rex 和 tmux(有 sshd 时也测远程),使用独立的 HOME 和 XDG_RUNTIME_DIR,不碰现有会话
 ```
 
 发布新版本:改 `Cargo.toml` 里的版本号并合并到 `main`,再推送同名标签(如 `v0.1.0`)。

@@ -677,14 +677,15 @@ fn send(out: &mut impl Write, command: &Command, keep: &[u8], keys: &str) -> io:
 }
 
 /// The outer terminal scales a picture to fill its cells and centres it. Whether
-/// that is close enough to what the program asked for.
+/// that is close enough to what the program asked for. For the program's own
+/// placeholders that is what it asked for, but not for a part of the image.
 fn fits(placement: &Placement, image: &Image) -> bool {
-    if placement.is_virtual {
-        return true;
-    }
     let crop = placement.crop;
     if (crop.width, crop.height) != (image.width, image.height) {
         return false;
+    }
+    if placement.is_virtual {
+        return true;
     }
     let width = f64::from(placement.columns * u32::from(placement.cell.0));
     let height = f64::from(placement.rows * u32::from(placement.cell.1));
@@ -703,15 +704,24 @@ fn fits(placement: &Placement, image: &Image) -> bool {
     })
 }
 
-/// Draw the part that a placement shows on a picture of exactly its cells.
+/// Draw the part that a placement shows on a picture of exactly its cells. For
+/// the program's own placeholders, the part is the whole picture, because the
+/// outer terminal has to scale it.
 fn redraw(placement: &Placement, source: &Command) -> Option<Command> {
-    let width = (placement.columns * u32::from(placement.cell.0)) as usize;
-    let height = (placement.rows * u32::from(placement.cell.1)) as usize;
-    if width * height * 4 > MAX_PIXEL_BYTES {
+    let crop = placement.crop;
+    let (width, height, drawn) = if placement.is_virtual {
+        let drawn = Rectangle { x: 0, y: 0, ..crop };
+        (crop.width, crop.height, drawn)
+    } else {
+        let width = placement.columns * u32::from(placement.cell.0);
+        let height = placement.rows * u32::from(placement.cell.1);
+        (width, height, placement.drawn)
+    };
+    let (width, height) = (width as usize, height as usize);
+    if !(1..=MAX_PIXEL_BYTES).contains(&(width * height * 4)) {
         return None;
     }
     let (image_width, pixels) = decode(source)?;
-    let (crop, drawn) = (placement.crop, placement.drawn);
     let mut canvas = vec![0; width * height * 4];
     let from = |at: u32, start: u32, size: u32, drawn: u32| {
         (start + (u64::from(at) * u64::from(size) / u64::from(drawn)) as u32) as usize
@@ -1003,6 +1013,21 @@ mod tests {
         let drawn = redraw(&placement, &source).unwrap();
         let (width, pixels) = decode(&drawn).unwrap();
         assert_eq!((width, pixels), (2, [0, 0, 255, 255].repeat(4)));
+    }
+
+    #[test]
+    fn placeholders_show_only_the_chosen_part() {
+        // The outer terminal gets the part at its own size, and scales it.
+        for (keys, size) in [("", "s=20,v=40"), (",x=5,y=8,w=10,h=6", "s=10,v=6")] {
+            let (_, emulator) = run(&[&red(&format!("a=T,U=1,i=7,c=3,r=2{keys}"))]);
+            let key = emulator.graphics.keys().next().unwrap();
+            let mut out = Vec::new();
+            let mut uploads = Uploads::default();
+            uploads.show(&mut out, &emulator.graphics, key).unwrap();
+            let sent = String::from_utf8(out).unwrap();
+            assert!(sent.contains(size), "{sent}");
+            assert!(sent.ends_with(&format!("\x1b_Ga=p,U=1,i={key},c=3,r=2,q=2\x1b\\")));
+        }
     }
 
     #[test]
