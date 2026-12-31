@@ -16,7 +16,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
-use crate::agents::{BLOCKED_ICON, LAUNCHABLE, SESSION_PREFIX};
+use crate::agents::{LAUNCHABLE, SESSION_PREFIX};
 use crate::app::{App, Hit, ViewState};
 use crate::graphics::{Graphics, PLACEHOLDER, Part, PlaceholderReader};
 use crate::keys::{Action, BINDINGS, COPY_MODE_HELP, PREFIX};
@@ -537,24 +537,23 @@ fn status_left(app: &App, view: &ViewState, with_identity: bool) -> Vec<Segment>
         window.zoomed_block_id.is_some() || window.tiled_zoomed_block_id.is_some()
     });
     let zoom = if zoomed { "Z " } else { "" };
-    // The colour changes while the prefix waits for its key.
-    let on_top = app.views.last().map(|top| &top.session.session_id);
-    let waiting = app.prefix_pressed && on_top == Some(&view.session.session_id);
-    let color = if waiting { ACCENT } else { FOREGROUND };
     let bold = Modifier::BOLD;
     let session = Segment {
         hit: Some(Hit::Session),
         ..segment(
             format!(" {}:{window}.{} {zoom}", view.session.label, pane + 1),
-            style(BACKGROUND, color).add_modifier(bold),
+            style(BACKGROUND, FOREGROUND).add_modifier(bold),
         )
     };
     if !with_identity {
-        return vec![session, segment(ARROW_RIGHT, style(color, Color::Reset))];
+        return vec![
+            session,
+            segment(ARROW_RIGHT, style(FOREGROUND, Color::Reset)),
+        ];
     }
     vec![
         session,
-        segment(ARROW_RIGHT, style(color, MUTED)),
+        segment(ARROW_RIGHT, style(FOREGROUND, MUTED)),
         Segment {
             hit: Some(Hit::Server),
             ..segment(
@@ -588,23 +587,10 @@ fn status_right(app: &App, view: &ViewState) -> Vec<Segment> {
     } else {
         summary
     };
-    // An agent that waits for an answer stands out like a window with a bell.
-    let alarm = style(BACKGROUND, RED).add_modifier(Modifier::BOLD);
-    let blocked = summary
-        .strip_prefix("agents ")
-        .and_then(|counts| counts.split_once(BLOCKED_ICON));
-    let parts = match blocked {
-        Some((count, rest)) => vec![
-            ("agents ".to_string(), text),
-            (format!("{count}{BLOCKED_ICON}"), alarm),
-            (rest.to_string(), text),
-        ],
-        None => vec![(summary, text)],
-    };
-    segments.extend(parts.into_iter().map(|(part, style)| Segment {
+    segments.push(Segment {
         hit: Some(Hit::AgentPicker),
-        ..segment(part, style)
-    }));
+        ..segment(summary, text)
+    });
     segments.push(segment(" ", text));
     if managed {
         segments.push(segment(DIVIDER, text));

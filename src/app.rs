@@ -172,7 +172,7 @@ pub struct App {
     directories: HashMap<String, String>,
     /// Views of sessions that are not on screen, for the session list.
     session_views: HashMap<String, SessionView>,
-    pub prefix_pressed: bool,
+    prefix_pressed: bool,
     drag: Option<Drag>,
     copied: String,
     outer_focused: bool,
@@ -1208,7 +1208,6 @@ impl App {
             return;
         }
         if std::mem::take(&mut self.prefix_pressed) {
-            self.dirty = true;
             if let Some(action) = keys::lookup(event, true) {
                 self.perform(action);
             }
@@ -1216,7 +1215,6 @@ impl App {
         }
         if keys::is_prefix(event) {
             self.prefix_pressed = true;
-            self.dirty = true;
             return;
         }
         if let Some(action) = keys::lookup(event, false) {
