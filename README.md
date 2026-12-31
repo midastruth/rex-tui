@@ -10,12 +10,20 @@ rex-tui 像 `tmux attach` 一样接上去,界面和快捷键照搬
 
 ## 安装
 
-需要 Rex(在 1.0.1 上测试)、Rust 1.88 以上,以及一款 Nerd Font。
+需要 Rex(在 1.0.1 上测试)和一款 Nerd Font。支持 Linux 的 x86_64 和 aarch64。
 
 ```sh
 curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh   # 安装 Rex
-git clone git@github.com:midastruth/rex-tui.git
-cargo install --locked --path rex-tui
+curl -fsSL https://github.com/midastruth/rex-tui/releases/latest/download/install.sh | sh
+```
+
+rex-tui 装到 `~/.local/bin`,再运行一次就是升级,删除 `~/.local/bin/rex-tui` 就是卸载。
+在 `sh` 前面加 `REX_TUI_VERSION=0.1.0` 可以指定版本,加 `REX_TUI_BIN_DIR=目录` 可以换位置。
+
+从源码安装需要 Rust 1.88 以上:
+
+```sh
+cargo install --locked --git https://github.com/midastruth/rex-tui
 ```
 
 ## 使用
@@ -91,3 +99,6 @@ rex-tui -S build
 cargo test
 cargo build && python3 tests/e2e.py   # 需要 rex 和 tmux(有 sshd 时也测远程),使用独立的 HOME,不碰现有会话
 ```
+
+发布新版本:改 `Cargo.toml` 里的版本号并合并到 `main`,再推送同名标签(如 `v0.1.0`)。
+GitHub Actions 会构建并发布到 Releases。
