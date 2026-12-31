@@ -133,6 +133,9 @@ def scenario(t: Harness) -> None:
     print("ok    its kind and colour are kept")
     t.keys("clear; printf '⚠️|\\n👨‍💻|\\n\\033[2;5Hx\\n'", "Enter")
     t.expect("text after an emoji is in Rex's column", r"^⚠\ufe0f? ?\|.*\n👨\S*\| x")
+    # Newer versions of tmux, like Kitty, erase an emoji when half of it is.
+    t.keys("clear; echo hello; sleep 0.3; printf '\\033[1;1H⚠️|\\n'", "Enter")
+    t.expect("an emoji can replace other text", r"^⚠\ufe0f? ?\|lo ")
     # tmux does not show images, but the text around one must be in place.
     t.keys("clear; printf 'a\\033_Ga=T,f=24,s=1,v=1,c=3,r=2,q=2;AAAA\\033\\\\b\\n'", "Enter")
     t.expect("an image moves the text after it", r"^a +│.*\n    b +│")

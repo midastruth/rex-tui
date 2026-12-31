@@ -8,7 +8,7 @@ use crossterm::cursor::MoveTo;
 use crossterm::queue;
 use crossterm::style::Print;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
-use ratatui::buffer::{Cell, CellDiffOption};
+use ratatui::buffer::{Cell, CellDiffOption, CellWidth};
 use ratatui::layout::{Position, Size};
 use ratatui::style::{Color, Modifier};
 
@@ -117,7 +117,14 @@ impl<W: Write> Backend for Outer<W> {
         let writer = &mut self.inner;
         let mut next = None;
         let mut style = None;
+        let mut covered = None;
         for (x, y, cell) in content {
+            let symbol = cell.symbol();
+            // ratatui blanks the second half of some emoji after drawing them,
+            // which in many terminals erases the emoji.
+            if covered == Some((x, y)) && symbol == " " {
+                continue;
+            }
             if next != Some((x, y)) {
                 queue!(writer, MoveTo(x, y))?;
             }
@@ -126,11 +133,16 @@ impl<W: Write> Backend for Outer<W> {
                 queue!(writer, Print(sgr(cell)))?;
                 style = Some(wanted);
             }
-            let symbol = cell.symbol();
+            let is_cluster = symbol.chars().nth(1).is_some();
+            covered = (cell.cell_width() == 2).then_some((x + 1, y));
+            if is_cluster && covered.is_some() {
+                // Some terminals draw it in one column and leave the old text in
+                // the other, so that has to go first.
+                queue!(writer, Print("  "), MoveTo(x, y))?;
+            }
             queue!(writer, Print(symbol))?;
             // Terminals disagree on how far a cluster moves the cursor.
-            let certain =
-                symbol.chars().nth(1).is_none() && cell.diff_option == CellDiffOption::None;
+            let certain = !is_cluster && cell.diff_option == CellDiffOption::None;
             next = certain.then_some((x + 1, y));
         }
         queue!(writer, Print("\x1b[0m"))
@@ -210,6 +222,24 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_written_over_the_second_half_of_an_emoji() {
+        for emoji in ["⚠\u{fe0f}", "❤\u{fe0f}", "👨\u{200d}💻"] {
+            let mut before = Buffer::empty(Rect::new(0, 0, 5, 1));
+            before.set_string(0, 0, "hello", Style::new());
+            let mut after = before.clone();
+            after.set_string(0, 0, format!("{emoji}|"), Style::new());
+            let mut bytes = Vec::new();
+            Outer::new(&mut bytes)
+                .draw(before.diff(&after).into_iter())
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(bytes).unwrap(),
+                format!("\x1b[1;1H\x1b[0m  \x1b[1;1H{emoji}\x1b[1;3H|\x1b[0m")
+            );
+        }
+    }
+
+    #[test]
     fn the_cursor_is_placed_again_after_a_cluster() {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 1));
         buffer[(0, 0)].set_symbol("👨\u{200d}💻");
@@ -217,7 +247,7 @@ mod tests {
         buffer[(3, 0)].set_char('b');
         assert_eq!(
             written(&buffer),
-            "\x1b[1;1H\x1b[0m👨\u{200d}💻\x1b[1;3Hab\x1b[0m"
+            "\x1b[1;1H\x1b[0m  \x1b[1;1H👨\u{200d}💻\x1b[1;3Hab\x1b[0m"
         );
     }
 }
