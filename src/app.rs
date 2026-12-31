@@ -44,7 +44,13 @@ const SHELL: &str = "com.superlogical.terminal.shell";
 const AGENT_POPUP: (u16, u16) = (90, 90);
 const PI_POPUP: (u16, u16) = (68, 95);
 const PI_SESSION: &str = "agent-pi-alyn";
+/// Where Pi starts, from the home directory. $REX_TUI_PI_DIR overrides it.
 const PI_DIRECTORY: &str = "workspace/alyn";
+/// Rex shows nothing at all when a directory does not exist, so Pi goes there
+/// itself, and otherwise stays in the directory of the current pane.
+const PI_COMMAND: &str = r#"cd -- "$0" 2>/dev/null; exec pi"#;
+const FIND_FILES: &str =
+    r#"file=$(fzf --preview 'bat --style=numbers --color=always -- {}') && exec nvim -- "$file""#;
 
 pub enum Message {
     Control(ControlMessage),
@@ -955,6 +961,9 @@ impl App {
         self.message = None;
         self.panes.clear();
         self.sessions.clear();
+        self.agents = Agents::default();
+        self.directories.clear();
+        self.bells.clear();
         self.reported_focus = None;
         let showing = self
             .views
@@ -967,12 +976,12 @@ impl App {
         self.refresh_sessions();
         let connection = self.connection.clone();
         let messages = self.messages.clone();
+        let is_remote = self.server.is_remote();
         tokio::spawn(async move {
-            // A restarted server restores sessions with their old IDs.
-            let sessions = list_sessions(&connection).await.unwrap_or_default();
-            let kept = sessions.iter().find(|(id, _)| Some(id) == showing.as_ref());
-            let target = kept.or(sessions.first()).map(|(id, _)| id.clone());
-            attach(connection, messages, target.unwrap_or_default(), None).await;
+            match choose_session(&connection, showing.as_deref(), is_remote).await {
+                Ok(session_id) => attach(connection, messages, session_id, None).await,
+                Err(error) => drop(messages.send(Message::OpenFailed(error.to_string()))),
+            }
         });
     }
 
@@ -1944,8 +1953,7 @@ impl App {
             }
             Action::HunkDiff => self.float(0.98, vec!["hunk".into(), "diff".into()]),
             Action::FindFiles => {
-                let preview = "fzf --preview 'bat --style=numbers --color=always {}'";
-                self.float(0.95, vec!["bash".into(), "-lc".into(), preview.into()]);
+                self.float(0.95, vec!["bash".into(), "-lc".into(), FIND_FILES.into()]);
             }
             Action::PiPopup => {
                 if self.popup_is_open() {
@@ -1955,11 +1963,13 @@ impl App {
                 match existing {
                     Some((session, _)) => self.open(session.clone(), Some(PI_POPUP)),
                     None => {
-                        let home = &self.link.home;
+                        let chosen = std::env::var("REX_TUI_PI_DIR").ok();
+                        let directory = pi_directory(chosen.as_deref(), &self.link.home);
+                        let command = ["sh", "-c", PI_COMMAND, &directory];
                         self.create_session(
                             Some(PI_SESSION.to_string()),
-                            Some(vec!["pi".to_string()]),
-                            Some(format!("{home}/{PI_DIRECTORY}")),
+                            Some(command.map(String::from).to_vec()),
+                            None,
                             Some(PI_POPUP),
                         );
                     }
@@ -2524,33 +2534,53 @@ impl Opened {
         })
     }
 
-    /// Choose the first session a person made, creating one if there is none.
     pub async fn show_first_session(&mut self) -> Result<()> {
-        let sessions = list_sessions(&self.connection).await?;
-        let ordinary = sessions
-            .iter()
-            .find(|(_, label)| !label.starts_with(SESSION_PREFIX));
-        match ordinary.or(sessions.first()) {
-            Some((session_id, _)) => self.session_id = session_id.clone(),
-            None => self.show_new_session(None).await?,
-        }
+        self.session_id = choose_session(&self.connection, None, self.server.is_remote()).await?;
         Ok(())
     }
 
     pub async fn show_new_session(&mut self, label: Option<String>) -> Result<()> {
-        // Another machine doesn't have this directory; Rex uses the home there.
-        let directory = std::env::current_dir()
-            .ok()
-            .filter(|_| !self.server.is_remote())
-            .map(|path| path.display().to_string());
-        let mut request = json!({"initial_windows": [{"layout": shell_layout(None, directory)}]});
-        if let Some(label) = label {
-            request["label"] = label.into();
-        }
-        let reply = self.connection.call("session.create", request).await?;
-        self.session_id = reply["session_id"].as_str().unwrap_or_default().to_string();
+        self.session_id = new_session(&self.connection, label, self.server.is_remote()).await?;
         Ok(())
     }
+}
+
+/// The session to show: the one shown before, if it is still there (a restarted
+/// server restores sessions with their old IDs), or else the first one a person
+/// made. Creates one if there is none.
+async fn choose_session(
+    connection: &Connection,
+    before: Option<&str>,
+    is_remote: bool,
+) -> Result<String> {
+    let sessions = list_sessions(connection).await?;
+    let kept = sessions.iter().find(|(id, _)| Some(id.as_str()) == before);
+    let ordinary = || {
+        let mut sessions = sessions.iter();
+        sessions.find(|(_, label)| !label.starts_with(SESSION_PREFIX))
+    };
+    match kept.or_else(ordinary).or(sessions.first()) {
+        Some((session_id, _)) => Ok(session_id.clone()),
+        None => new_session(connection, None, is_remote).await,
+    }
+}
+
+async fn new_session(
+    connection: &Connection,
+    label: Option<String>,
+    is_remote: bool,
+) -> Result<String> {
+    // Another machine doesn't have this directory; Rex uses the home there.
+    let directory = std::env::current_dir()
+        .ok()
+        .filter(|_| !is_remote)
+        .map(|path| path.display().to_string());
+    let mut request = json!({"initial_windows": [{"layout": shell_layout(None, directory)}]});
+    if let Some(label) = label {
+        request["label"] = label.into();
+    }
+    let reply = connection.call("session.create", request).await?;
+    Ok(reply["session_id"].as_str().unwrap_or_default().to_string())
 }
 
 async fn connect(
@@ -2615,6 +2645,17 @@ pub async fn list_sessions(connection: &Connection) -> Result<Vec<(String, Strin
         .iter()
         .map(|s| (text(&s["session_id"]), text(&s["label"])))
         .collect())
+}
+
+/// `chosen` can be absolute, or start from the home directory on the server.
+fn pi_directory(chosen: Option<&str>, home: &str) -> String {
+    let directory = chosen.filter(|path| !path.is_empty());
+    let directory = directory.unwrap_or(PI_DIRECTORY);
+    if directory.starts_with('/') {
+        return directory.to_string();
+    }
+    let below_home = directory.strip_prefix('~').unwrap_or(directory);
+    format!("{home}/{}", below_home.trim_start_matches('/'))
 }
 
 pub fn shell_layout(command: Option<Vec<String>>, directory: Option<String>) -> Value {
@@ -2733,4 +2774,20 @@ fn write_terminal(sequence: &str) {
     let mut stdout = std::io::stdout();
     let _ = stdout.write_all(sequence.as_bytes());
     let _ = stdout.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pi_directory_can_be_chosen() {
+        let directory = |chosen| pi_directory(chosen, "/home/me");
+        assert_eq!(directory(None), "/home/me/workspace/alyn");
+        assert_eq!(directory(Some("")), "/home/me/workspace/alyn");
+        assert_eq!(directory(Some("~/notes")), "/home/me/notes");
+        assert_eq!(directory(Some("notes")), "/home/me/notes");
+        assert_eq!(directory(Some("~")), "/home/me/");
+        assert_eq!(directory(Some("/srv/pi")), "/srv/pi");
+    }
 }
