@@ -16,7 +16,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
-use crate::agents::{LAUNCHABLE, SESSION_PREFIX};
+use crate::agents::{LAUNCHABLE, SESSION_PREFIX, State};
 use crate::app::{App, Hit, ViewState};
 use crate::graphics::{Graphics, PLACEHOLDER, Part, PlaceholderReader};
 use crate::keys::{Action, BINDINGS, COPY_MODE_HELP, PREFIX};
@@ -27,6 +27,7 @@ use crate::pane::Pane;
 
 const BACKGROUND: Color = Color::Indexed(0);
 const RED: Color = Color::Indexed(1);
+const GREEN: Color = Color::Indexed(2);
 const YELLOW: Color = Color::Indexed(3);
 const ACCENT: Color = Color::Indexed(4);
 const FOREGROUND: Color = Color::Indexed(7);
@@ -766,28 +767,39 @@ fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Dra
         height: 1,
         ..list
     };
-    let prompt_end = put(buffer, row(0), 0, "> ", popup_style().fg(ACCENT));
-    let query: String = picker.query.text.iter().collect();
-    put(buffer, row(0), prompt_end, &query, popup_style());
-    let before: String = picker.query.text[..picker.query.cursor].iter().collect();
-    let column = (prompt_end + before.width() as u16).min(list.width.saturating_sub(1));
-    drawn.cursor = Some((Position::new(list.x + column, list.y), CursorShape::Block));
-
-    let matches = picker.matches();
     let muted = popup_style().fg(MUTED);
-    put(
-        buffer,
-        row(1),
-        0,
-        &format!("  {}/{}", matches.len(), picker.rows.len()),
-        muted,
-    );
-    let help = match picker.kind {
-        PickerKind::Agents => "enter open · ^x kill · ^r kill all idle",
-        PickerKind::Servers => "enter connect · type ssh://… to add",
-        _ => "enter switch · ^x kill",
+    let matches = picker.matches();
+    let count = format!("{}/{}", matches.len(), picker.rows.len());
+    let count_start = list.width.saturating_sub(count.width() as u16 + 1);
+    put(buffer, row(0), count_start, &count, muted);
+    // The count stays readable next to a long query.
+    let search = Rect {
+        width: count_start.saturating_sub(1),
+        ..row(0)
     };
-    put(buffer, row(list.height - 1), 0, help, muted);
+    let prompt_style = popup_style().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let prompt_end = put(buffer, search, 1, "> ", prompt_style);
+    let query: String = picker.query.text.iter().collect();
+    put(buffer, search, prompt_end, &query, popup_style());
+    let before: String = picker.query.text[..picker.query.cursor].iter().collect();
+    let column = (prompt_end + before.width() as u16).min(search.width.saturating_sub(1));
+    drawn.cursor = Some((Position::new(list.x + column, list.y), CursorShape::Block));
+    let content = inner(frame);
+    for x in content.x..content.right() {
+        buffer[(x, content.y + 1)].set_symbol("─").set_style(muted);
+    }
+
+    let keys: &[(&str, &str)] = match picker.kind {
+        PickerKind::Agents => &[("enter", "open"), ("^x", "kill"), ("^r", "kill all idle")],
+        PickerKind::Servers => &[("enter", "connect"), ("ssh://…", "add")],
+        _ => &[("enter", "switch"), ("^x", "kill")],
+    };
+    let footer = row(list.height - 1);
+    let mut column = 1;
+    for (key, what) in keys {
+        column = put(buffer, footer, column, key, popup_style());
+        column = put(buffer, footer, column + 1, what, muted) + 2;
+    }
 
     if matches.is_empty() {
         let text = match picker.kind {
@@ -795,66 +807,80 @@ fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Dra
             PickerKind::Agents => "No agents running. M-i launches one.",
             _ => "",
         };
-        put(buffer, row(3), 2, text, popup_style());
+        put(buffer, row(3), 3, text, popup_style());
     }
     let words = picker.words();
     let text_width = matches.iter().map(|row| row.text.width()).max();
     let text_width = text_width.unwrap_or(0) as u16;
-    let visible = usize::from(list.height - 3);
+    // A line stays free above the keys.
+    let visible = usize::from(list.height.saturating_sub(4)).max(1);
     let first = (picker.selected + 1).saturating_sub(visible);
     for (index, entry) in matches.iter().enumerate().skip(first).take(visible) {
         let line = row(2 + (index - first) as u16);
         let selected = index == picker.selected;
+        // Not the accent colour, which would hide the colours of the states.
         let row_style = if selected {
-            highlight().add_modifier(Modifier::BOLD)
+            style(FOREGROUND, MUTED).add_modifier(Modifier::BOLD)
         } else {
             popup_style()
         };
         fill(buffer, line, row_style);
-        put(
-            buffer,
-            line,
-            0,
-            if selected { "▌ " } else { "  " },
-            row_style,
-        );
-        let end = put_cut(buffer, line, 2, &entry.text, row_style);
-        mark_words(buffer, line, 2, &entry.text, &words, selected);
-        // Without a preview, what would be above it can go on the row.
-        let detail = if preview.width == 0 && entry.detail.is_empty() {
-            &entry.heading
+        if selected {
+            put(buffer, line, 0, "▌", row_style.fg(ACCENT));
+        }
+        if picker.kind == PickerKind::Agents {
+            // The state first, and how long it has lasted at the right edge.
+            let age = line.width.saturating_sub(entry.detail.width() as u16 + 1);
+            put(buffer, line, age, &entry.detail, row_style);
+            let line = Rect {
+                width: age.saturating_sub(1),
+                ..line
+            };
+            if let Some(state) = entry.state {
+                put_state(buffer, line, 2, state, state.label(), row_style);
+                mark_words(buffer, line, 4, state.label(), &words);
+            }
+            put_cut(buffer, line, 13, &entry.text, row_style);
+            mark_words(buffer, line, 13, &entry.text, &words);
         } else {
-            &entry.detail
-        };
-        if !detail.is_empty() {
+            let end = put_cut(buffer, line, 2, &entry.text, row_style);
+            mark_words(buffer, line, 2, &entry.text, &words);
             let start = end.max(2 + text_width) + 2;
-            put_cut(buffer, line, start, detail, row_style);
+            put_cut(buffer, line, start, &entry.detail, row_style);
+            if let Some(state) = entry.state {
+                // Wide enough for "10 windows".
+                let start = start + 12;
+                put_state(buffer, line, start, state, state.label(), row_style);
+                mark_words(buffer, line, start + 2, state.label(), &words);
+            }
         }
         drawn.hits.push((line, Hit::Row(index)));
     }
 
-    for y in preview.y..preview.bottom() {
-        if preview.width > 0 {
-            buffer[(preview.x, y)].set_symbol("│").set_style(muted);
-        }
-    }
     let mut screen = Rect {
         x: preview.x + 1,
         width: preview.width.saturating_sub(1),
         ..preview
     };
-    let heading = picker.current().map_or("", |row| row.heading.as_str());
-    if !heading.is_empty() && screen.width > 0 && screen.height > 2 {
-        let line = Rect {
+    if preview.width > 0 {
+        for y in preview.y..preview.bottom() {
+            let symbol = if y == preview.y + 1 { "┼" } else { "│" };
+            buffer[(preview.x, y)].set_symbol(symbol).set_style(muted);
+        }
+        let mut line = Rect {
             height: 1,
             ..screen
         };
-        put_cut(buffer, line, 1, heading, popup_style().fg(ACCENT));
-        mark_words(buffer, line, 1, heading, &words, false);
-        for x in screen.x..screen.right() {
-            buffer[(x, screen.y + 1)].set_symbol("─").set_style(muted);
+        let current = picker.current();
+        if let (PickerKind::Agents, Some(state)) = (picker.kind, current.and_then(|r| r.state)) {
+            let text = state.description();
+            let start = line.width.saturating_sub(text.width() as u16 + 3);
+            put_state(buffer, line, start, state, text, popup_style());
+            line.width = start.saturating_sub(1);
         }
-        buffer[(preview.x, screen.y + 1)].set_symbol("├");
+        let heading = current.map_or("", |row| row.heading.as_str());
+        put_cut(buffer, line, 1, heading, popup_style().fg(ACCENT));
+        mark_words(buffer, line, 1, heading, &words);
         screen.y += 2;
         screen.height -= 2;
     }
@@ -1065,15 +1091,26 @@ fn draw_help(help: &Help, area: Rect, buffer: &mut Buffer, drawn: &mut Drawn) {
     }
 }
 
+/// A dot in the state's colour, and text about it.
+fn put_state(buffer: &mut Buffer, line: Rect, column: u16, state: State, text: &str, base: Style) {
+    let color = match state {
+        State::Blocked => RED,
+        State::Done => ACCENT,
+        State::Idle => GREEN,
+        State::Working => YELLOW,
+        State::Unknown => FOREGROUND,
+    };
+    let dot = if state == State::Unknown {
+        "○"
+    } else {
+        "●"
+    };
+    let end = put(buffer, line, column, dot, base.fg(color));
+    put(buffer, line, end + 1, text, base.fg(color));
+}
+
 /// Highlight the words of a query in text that was put at `column`.
-fn mark_words(
-    buffer: &mut Buffer,
-    line: Rect,
-    column: u16,
-    text: &str,
-    words: &[String],
-    selected: bool,
-) {
+fn mark_words(buffer: &mut Buffer, line: Rect, column: u16, text: &str, words: &[String]) {
     let characters: Vec<char> = text.chars().collect();
     let lower: Vec<char> = characters
         .iter()
@@ -1089,11 +1126,9 @@ fn mark_words(
             let from = column + width(&characters[..start]);
             let to = from + width(&characters[start..start + word.len()]);
             for x in from..to.min(line.width) {
-                let mark = if selected {
-                    Style::new().add_modifier(Modifier::UNDERLINED)
-                } else {
-                    Style::new().fg(YELLOW).add_modifier(Modifier::BOLD)
-                };
+                let mark = Style::new()
+                    .fg(YELLOW)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
                 buffer[(line.x + x, line.y)].set_style(mark);
             }
         }

@@ -185,7 +185,7 @@ def scenario(t: Harness) -> None:
     t.status("a working agent shows in the status line", r"agents 1[🌑-🌘]")
     t.status("finished work shows as done until seen", r"agents 1✓")
     t.keys("M-u")
-    t.expect("the picker lists and previews it", r"🔵 done +pi-1 .*│")
+    t.expect("the picker lists and previews it", r"● done +pi-1 .*│")
     t.keys("Enter")
     t.expect("opening it", r"agent-pi-1:0\.1")
     t.keys("block", "Enter")

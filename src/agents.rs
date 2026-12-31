@@ -33,11 +33,11 @@ impl State {
 
     pub fn label(self) -> &'static str {
         match self {
-            State::Blocked => "🔴 blocked",
-            State::Done => "🔵 done   ",
-            State::Idle => "🟢 idle   ",
-            State::Working => "🟡 working",
-            State::Unknown => "⚪ unknown",
+            State::Blocked => "blocked",
+            State::Done => "done",
+            State::Idle => "idle",
+            State::Working => "working",
+            State::Unknown => "unknown",
         }
     }
 

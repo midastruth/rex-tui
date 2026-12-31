@@ -15,6 +15,7 @@ use crossterm::event::{
 use ratatui::layout::{Position, Rect};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use unicode_width::UnicodeWidthStr;
 
 use crate::agents::{self, Agents, LAUNCHABLE, SESSION_PREFIX, State};
 use crate::keys::{self, Action, Direction};
@@ -2278,25 +2279,24 @@ impl App {
         };
         let mut agents: Vec<_> = self.agents.by_block.iter().collect();
         agents.sort_by_key(|(block, agent)| (agent.state.rank(), agent.changed.elapsed(), *block));
-        agents
+        let agents: Vec<_> = agents
             .into_iter()
             .map(|(block_id, agent)| {
-                let label = label_of(&agent.session_id);
-                let managed = label.strip_prefix(SESSION_PREFIX);
+                let managed = label_of(&agent.session_id).strip_prefix(SESSION_PREFIX);
+                (block_id, agent, managed, managed.unwrap_or(&agent.tool))
+            })
+            .collect();
+        let longest = agents.iter().map(|agent| agent.3.width()).max();
+        let longest = longest.unwrap_or(0);
+        agents
+            .into_iter()
+            .map(|(block_id, agent, managed, name)| {
+                let gap = " ".repeat(longest - name.width() + 2);
                 PickerRow {
-                    text: format!(
-                        "{}  {:<9} {:<14} {:>4}",
-                        agent.state.label(),
-                        managed.unwrap_or(&agent.tool),
-                        base_name(&agent.cwd),
-                        agents::humanize(agent.changed.elapsed().as_secs()),
-                    ),
-                    detail: String::new(),
-                    heading: format!(
-                        "{} · {}",
-                        self.short_path(&agent.cwd),
-                        agent.state.description()
-                    ),
+                    text: format!("{name}{gap}{}", base_name(&agent.cwd)),
+                    detail: agents::humanize(agent.changed.elapsed().as_secs()),
+                    state: Some(agent.state),
+                    heading: self.short_path(&agent.cwd),
                     session_id: agent.session_id.clone(),
                     window_id: None,
                     block_id: Some(block_id.clone()),
@@ -2332,19 +2332,13 @@ impl App {
             .or_else(|| self.session_views.get(session_id))
     }
 
-    /// How many windows a session has, and what its agents need.
-    fn session_detail(&self, session_id: &str) -> String {
-        let mut parts = Vec::new();
-        if let Some(view) = self.session_view(session_id) {
-            parts.push(count(view.windows.len(), "window"));
-        }
+    /// What the agent in a session that needs attention most does.
+    fn session_state(&self, session_id: &str) -> Option<State> {
         let agents = self.agents.by_block.values();
-        let state = agents
+        agents
             .filter(|agent| agent.session_id == session_id && agent.state != State::Unknown)
             .map(|agent| agent.state)
-            .min_by_key(|state| state.rank());
-        parts.extend(state.map(|state| state.label().trim_end().to_string()));
-        parts.join("  ")
+            .min_by_key(|state| state.rank())
     }
 
     fn session_rows(&self) -> Vec<PickerRow> {
@@ -2360,7 +2354,10 @@ impl App {
                         ""
                     }
                 ),
-                detail: self.session_detail(session_id),
+                detail: self
+                    .session_view(session_id)
+                    .map_or(String::new(), |view| count(view.windows.len(), "window")),
+                state: self.session_state(session_id),
                 heading: self.heading_of(self.block_to_preview(session_id).as_ref()),
                 session_id: session_id.clone(),
                 window_id: None,
@@ -2397,6 +2394,7 @@ impl App {
             .map(|(index, window)| PickerRow {
                 text: format!("{index}: {}", self.window_name(window)),
                 detail: count(window.blocks().count(), "pane"),
+                state: None,
                 heading: self.heading_of(window.focused_block_id.as_ref()),
                 session_id: session.session_id.clone(),
                 window_id: Some(window.window_id.clone()),
@@ -2413,6 +2411,7 @@ impl App {
         let row = |text: String, server: Server, save| PickerRow {
             text,
             detail: String::new(),
+            state: None,
             heading: String::new(),
             session_id: String::new(),
             window_id: None,

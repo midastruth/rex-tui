@@ -4,6 +4,7 @@ use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::term::Term;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::agents::State;
 use crate::keys::{self, Action};
 use crate::server::Server;
 
@@ -160,6 +161,8 @@ pub struct PickerRow {
     pub text: String,
     /// Shown after the text. The query doesn't search it.
     pub detail: String,
+    /// What the agent in it does. Its name is searched too.
+    pub state: Option<State>,
     /// Shown above the preview, and searched.
     pub heading: String,
     pub session_id: String,
@@ -210,7 +213,8 @@ impl Picker {
         self.rows
             .iter()
             .filter(|row| {
-                let text = format!("{} {}", row.text, row.heading).to_lowercase();
+                let state = row.state.map_or("", State::label);
+                let text = format!("{state} {} {}", row.text, row.heading).to_lowercase();
                 words.iter().all(|word| text.contains(word))
             })
             .collect()
@@ -299,6 +303,7 @@ mod tests {
         PickerRow {
             text: text.into(),
             detail: "detail".into(),
+            state: None,
             heading: String::new(),
             session_id: text.into(),
             window_id: None,
