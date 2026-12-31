@@ -260,8 +260,8 @@ pub const BINDINGS: &[Binding] = &[
     // tmux-argos
     prefix("u", AgentPicker, "Open agent picker"),
     prefix("y", AgentLauncher, "Launch an agent"),
-    root("C-M-u", AgentPicker, "Open agent picker"),
-    root("C-M-y", AgentLauncher, "Launch an agent"),
+    root("M-u", AgentPicker, "Open agent picker"),
+    root("M-i", AgentLauncher, "Launch an agent"),
 ];
 
 /// Copy-mode keys are matched in `pane.rs`; these lines are for the help popup.
