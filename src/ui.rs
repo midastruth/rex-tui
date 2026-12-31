@@ -2,12 +2,14 @@
 //! omarchy-tmux-config, using the terminal's own 16 colours, so an Omarchy theme
 //! change applies here too.
 
+use std::num::NonZeroU16;
+
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Term, TermMode, point_to_viewport};
 use alacritty_terminal::vte::ansi::{Color as TermColor, CursorShape, NamedColor};
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
@@ -247,11 +249,22 @@ fn draw_term(
                 target.set_char(cell.c);
             }
             Some(combining) => {
-                let symbol: String = std::iter::once(cell.c)
+                let mut symbol: String = std::iter::once(cell.c)
                     .chain(combining.iter().copied())
                     .collect();
+                if !wide {
+                    // Without clusters Rex keeps these apart; the outer terminal
+                    // would show a wide emoji, or join it to the next one.
+                    symbol.retain(|c| !matches!(c, '\u{fe0f}' | '\u{200d}'));
+                }
                 target.set_symbol(&symbol);
             }
+        }
+        let columns = 1 + u16::from(wide);
+        if target.symbol().width() != usize::from(columns) {
+            // Rex decides how much room the text has, not ratatui.
+            let columns = NonZeroU16::new(columns).unwrap_or(NonZeroU16::MIN);
+            target.set_diff_option(CellDiffOption::ForcedWidth(columns));
         }
         if wide {
             buffer[(position.x + 1, position.y)].reset();

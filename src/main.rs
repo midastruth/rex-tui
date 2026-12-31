@@ -1,5 +1,6 @@
 mod agents;
 mod app;
+mod clusters;
 mod keys;
 mod layout;
 mod margins;

@@ -1,10 +1,14 @@
-//! Left and right margins (DECLRMM and DECSLRM) on top of `alacritty_terminal`.
+//! What Rex's terminal does and `alacritty_terminal` does not: left and right
+//! margins (DECLRMM and DECSLRM) and clusters of characters (mode 2027).
 //!
 //! Rex's terminfo offers these margins, and Neovim uses them to scroll one of
 //! several side-by-side windows. `alacritty_terminal` scrolls whole lines only,
 //! which would take the neighbouring windows along. While the margins are
 //! narrower than the screen, `Screen` does the affected operations itself;
 //! everything else goes to the terminal unchanged.
+//!
+//! Rex draws a cluster such as an emoji with a skin tone in one cell or two, and
+//! programs that ask it so place the cursor accordingly. It does so by default.
 
 use std::time::Instant;
 
@@ -20,7 +24,10 @@ use alacritty_terminal::vte::ansi::{
 };
 use unicode_width::UnicodeWidthChar;
 
+use crate::clusters::{self, Join};
+
 const MARGIN_MODE: u16 = 69;
+const CLUSTER_MODE: u16 = 2027;
 
 // The parser drops the numbers of `CSI left ; right s`, and calling the screen
 // directly would overtake output the parser holds back during a synchronized
@@ -31,12 +38,26 @@ const LEFT_BASE: u16 = 20_000;
 const RIGHT_BASE: u16 = 40_000;
 const MAX_COLUMN: u16 = 19_999;
 
+/// Blank characters that programs hardly use.
+const NARROW_STAND_IN: char = '\u{2007}';
+const WIDE_STAND_IN: char = '\u{3000}';
+
 /// Parses output into a terminal, keeping track of the margins.
 #[derive(Default)]
 pub struct Emulator {
     parser: Processor,
     sequence: Sequence,
     margins: Margins,
+    clusters: Clusters,
+}
+
+/// Whether characters join into clusters.
+struct Clusters(bool);
+
+impl Default for Clusters {
+    fn default() -> Self {
+        Self(true)
+    }
 }
 
 impl Emulator {
@@ -45,6 +66,7 @@ impl Emulator {
         let mut screen = Screen {
             term,
             margins: &mut self.margins,
+            clusters: &mut self.clusters,
         };
         self.parser.advance(&mut screen, &bytes);
     }
@@ -63,6 +85,7 @@ impl Emulator {
         let mut screen = Screen {
             term,
             margins: &mut self.margins,
+            clusters: &mut self.clusters,
         };
         self.parser.stop_sync(&mut screen);
     }
@@ -148,6 +171,7 @@ struct Margins {
 struct Screen<'a, T: EventListener> {
     term: &'a mut Term<T>,
     margins: &'a mut Margins,
+    clusters: &'a mut Clusters,
 }
 
 impl<T: EventListener> Screen<'_, T> {
@@ -289,6 +313,15 @@ impl<T: EventListener> Screen<'_, T> {
         }
     }
 
+    /// Rex, like xterm, goes to the first column after inserting or deleting
+    /// lines.
+    fn leave_column(&mut self) {
+        let (line, _) = self.cursor();
+        if (self.top()..=self.bottom()).contains(&line) {
+            self.set_column(0);
+        }
+    }
+
     fn wrap(&mut self) {
         self.linefeed();
         let left = self.left();
@@ -334,7 +367,7 @@ impl<T: EventListener> Screen<'_, T> {
         }
         let column = self.cursor().1;
         if column + width <= limit {
-            self.term.input(c);
+            self.write(c, width);
         }
         if inserts {
             self.term.set_mode(Mode::Named(NamedMode::Insert));
@@ -342,6 +375,122 @@ impl<T: EventListener> Screen<'_, T> {
         if column + width >= limit {
             self.set_column(limit - 1);
             self.term.grid_mut().cursor.input_needs_wrap = true;
+        }
+    }
+}
+
+impl<T: EventListener> Screen<'_, T> {
+    /// Write a character that takes `width` columns. The terminal has its own
+    /// idea of a few widths, so those go in under a stand-in.
+    fn write(&mut self, c: char, width: usize) {
+        if c.width() == Some(width) {
+            return self.term.input(c);
+        }
+        let stand_in = if width == 1 {
+            NARROW_STAND_IN
+        } else {
+            WIDE_STAND_IN
+        };
+        self.term.input(stand_in);
+        if let Some((line, column)) = self.previous_cell() {
+            let cell = &mut self.term.grid_mut()[Line(line as i32)][Column(column)];
+            if cell.c == stand_in {
+                cell.c = c;
+            }
+        }
+    }
+
+    /// Where the character before the cursor starts.
+    fn previous_cell(&self) -> Option<(usize, usize)> {
+        let (line, column) = self.cursor();
+        let column = if self.term.grid().cursor.input_needs_wrap {
+            column
+        } else {
+            column.checked_sub(1)?
+        };
+        let cell = &self.term.grid()[Line(line as i32)][Column(column)];
+        let spacer = cell.flags.contains(Flags::WIDE_CHAR_SPACER);
+        Some((line, column.saturating_sub(usize::from(spacer))))
+    }
+
+    fn append(&mut self, c: char) {
+        if let Some((line, column)) = self.previous_cell() {
+            self.term.grid_mut()[Line(line as i32)][Column(column)].push_zerowidth(c);
+        }
+    }
+
+    /// Whether there is a character before the cursor. The terminal cannot tell
+    /// a space from a cell that was never written.
+    fn follows_text(&self) -> bool {
+        self.previous_cell().is_some_and(|(line, column)| {
+            self.term.grid()[Line(line as i32)][Column(column)].c != ' '
+        })
+    }
+
+    /// Add a character to the cluster before the cursor, if it belongs there.
+    fn join(&mut self, c: char) -> bool {
+        let Some((line, column)) = self.previous_cell().filter(|_| self.follows_text()) else {
+            return false;
+        };
+        let cell = &self.term.grid()[Line(line as i32)][Column(column)];
+        let is_wide = cell.flags.contains(Flags::WIDE_CHAR);
+        let fits = match clusters::join(cell.c, cell.zerowidth().unwrap_or_default(), c) {
+            Join::No => return false,
+            Join::Dropped => return true,
+            Join::Wide if !is_wide => self.widen(line, column),
+            Join::Narrow if is_wide => {
+                self.make_narrow(line, column);
+                true
+            }
+            Join::Same | Join::Wide | Join::Narrow => true,
+        };
+        if fits {
+            self.append(c);
+        }
+        true
+    }
+
+    /// Write the cluster in a cell again with two columns, on the next line if
+    /// this one is full.
+    fn widen(&mut self, line: usize, column: usize) -> bool {
+        let at_end = column == self.right() || column == self.last_column();
+        if at_end && !self.term.mode().contains(TermMode::LINE_WRAP) {
+            return false;
+        }
+        let cell = &self.term.grid()[Line(line as i32)][Column(column)];
+        let (c, rest) = (cell.c, cell.zerowidth().unwrap_or_default().to_vec());
+        self.set_column(column);
+        let inserts = self.term.mode().contains(TermMode::INSERT);
+        self.term.unset_mode(Mode::Named(NamedMode::Insert));
+        if self.narrow() {
+            self.input_between(WIDE_STAND_IN, 2);
+        } else {
+            self.term.input(WIDE_STAND_IN);
+        }
+        if inserts {
+            self.term.set_mode(Mode::Named(NamedMode::Insert));
+        }
+        if let Some((line, column)) = self.previous_cell() {
+            let cell = &mut self.term.grid_mut()[Line(line as i32)][Column(column)];
+            cell.c = c;
+            for c in rest {
+                cell.push_zerowidth(c);
+            }
+        }
+        true
+    }
+
+    fn make_narrow(&mut self, line: usize, column: usize) {
+        let row = &mut self.term.grid_mut()[Line(line as i32)];
+        row[Column(column)].flags.remove(Flags::WIDE_CHAR);
+        row[Column(column + 1)]
+            .flags
+            .remove(Flags::WIDE_CHAR_SPACER);
+        let (_, cursor) = self.cursor();
+        if cursor == self.right() || cursor == self.last_column() {
+            self.term.grid_mut().cursor.input_needs_wrap = false;
+        } else {
+            self.set_column(cursor - 1);
         }
     }
 }
@@ -357,9 +506,17 @@ macro_rules! forward {
 
 impl<T: EventListener> Handler for Screen<'_, T> {
     fn input(&mut self, c: char) {
-        match c.width() {
-            Some(width @ 1..) if self.narrow() => self.input_between(c, width),
-            _ => self.term.input(c),
+        let Some(width) = clusters::width(c) else {
+            return;
+        };
+        if self.clusters.0 && !c.is_ascii() && self.join(c) {
+            return;
+        }
+        match width {
+            0 if self.clusters.0 && self.follows_text() => {}
+            0 => self.append(c),
+            _ if self.narrow() => self.input_between(c, width),
+            _ => self.write(c, width),
         }
     }
 
@@ -468,7 +625,9 @@ impl<T: EventListener> Handler for Screen<'_, T> {
 
     fn linefeed(&mut self) {
         if !self.narrow() {
-            return self.term.linefeed();
+            self.term.linefeed();
+            self.term.grid_mut().cursor.input_needs_wrap = false;
+            return;
         }
         let (line, _) = self.cursor();
         if line == self.bottom() {
@@ -521,6 +680,7 @@ impl<T: EventListener> Handler for Screen<'_, T> {
     fn insert_blank_lines(&mut self, lines: usize) {
         if !self.narrow() {
             self.term.insert_blank_lines(lines);
+            self.leave_column();
         } else if self.in_region() {
             self.shift_lines(self.cursor().0, lines, false);
             self.set_column(self.left());
@@ -530,6 +690,7 @@ impl<T: EventListener> Handler for Screen<'_, T> {
     fn delete_lines(&mut self, lines: usize) {
         if !self.narrow() {
             self.term.delete_lines(lines);
+            self.leave_column();
         } else if self.in_region() {
             self.shift_lines(self.cursor().0, lines, true);
             self.set_column(self.left());
@@ -568,6 +729,7 @@ impl<T: EventListener> Handler for Screen<'_, T> {
     fn set_private_mode(&mut self, mode: PrivateMode) {
         match mode {
             PrivateMode::Unknown(MARGIN_MODE) => self.margins.enabled = true,
+            PrivateMode::Unknown(CLUSTER_MODE) => self.clusters.0 = true,
             // Without parameters this resets the margins, or saves the cursor
             // for a program that does not use margins.
             PrivateMode::Unknown(BARE_S) if self.margins.enabled => self.set_margins(0, 0),
@@ -591,6 +753,8 @@ impl<T: EventListener> Handler for Screen<'_, T> {
             self.margins.enabled = false;
             self.margins.region.left = 0;
             self.margins.region.right = None;
+        } else if mode == PrivateMode::Unknown(CLUSTER_MODE) {
+            self.clusters.0 = false;
         } else {
             self.term.unset_private_mode(mode);
             self.after_private_mode(mode);
@@ -599,6 +763,7 @@ impl<T: EventListener> Handler for Screen<'_, T> {
 
     fn reset_state(&mut self) {
         *self.margins = Margins::default();
+        *self.clusters = Clusters::default();
         self.term.reset_state();
     }
 
@@ -725,6 +890,27 @@ mod tests {
         let left = "\x1b[?69h\x1b[1;3s\x1b[1;1H";
         assert_eq!(screen(&[SCREEN, left, "\x1b[@"])[0], " ab|123");
         assert_eq!(screen(&[SCREEN, left, "\x1b[P"])[0], "bc |123");
+    }
+
+    #[test]
+    fn clusters_take_the_columns_rex_gives_them() {
+        // The screen shows only the first character of each cell; the letter
+        // after a cluster shows how wide it is.
+        for (text, line) in [
+            ("⚠\u{fe0f}a", "⚠ a"),
+            ("👨\u{200d}💻a", "👨 a"),
+            ("⌚\u{fe0e}a", "⌚a"),
+            ("🇫🇷a", "🇫 a"),
+            ("\x1b[?2027l⚠\u{fe0f}a", "⚠a"),
+            ("\x1b[?2027l👨\u{200d}💻a", "👨 💻 a"),
+            ("\x1b[?2027l\x1bc👨\u{200d}💻a", "👨 a"),
+        ] {
+            assert_eq!(screen(&[text])[0], line, "{text:?}");
+        }
+        // No room for the second column, on the screen or between margins.
+        assert_eq!(screen(&["\x1b[1;7H⚠\u{fe0f}a"])[..2], ["", "⚠ a"]);
+        let output = [SCREEN, "\x1b[?69h\x1b[5;6s\x1b[1;6H⚠\u{fe0f}"];
+        assert_eq!(screen(&output)[..2], ["abc|1 3", "def|⚠ 6"]);
     }
 
     #[test]
