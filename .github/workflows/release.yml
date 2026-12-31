@@ -1,0 +1,74 @@
+# Builds the Linux binaries. A pull request only builds and tests them;
+# a tag such as v0.1.0 publishes them as a GitHub release.
+name: release
+
+on:
+  pull_request:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # The musl targets link statically with the linker that Rust ships.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml has version $version"
+            exit 1
+          fi
+      - run: rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - run: cargo +stable test --locked
+      - name: Build
+        run: |
+          mkdir dist
+          for machine in x86_64 aarch64; do
+            cargo +stable build --release --locked --target "$machine-unknown-linux-musl"
+            tar -czf "dist/rex-tui-linux-$machine.tar.gz" -C "target/$machine-unknown-linux-musl/release" rex-tui
+          done
+          cp install.sh dist/
+          cd dist
+          sha256sum -- *.tar.gz > SHA256SUMS
+      - run: sh tests/install.sh dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: Publish
+        run: |
+          # The release exists already when the tag was made on the releases page.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+          fi
