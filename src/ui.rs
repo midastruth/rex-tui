@@ -431,15 +431,21 @@ fn status_left(app: &App, view: &ViewState) -> Vec<Segment> {
         .unwrap_or(0);
     let bold = Modifier::BOLD;
     vec![
-        segment(
-            format!(" {}:{window}.{} ", view.session.label, pane + 1),
-            style(BACKGROUND, FOREGROUND).add_modifier(bold),
-        ),
+        Segment {
+            hit: Some(Hit::Session),
+            ..segment(
+                format!(" {}:{window}.{} ", view.session.label, pane + 1),
+                style(BACKGROUND, FOREGROUND).add_modifier(bold),
+            )
+        },
         segment(ARROW_RIGHT, style(FOREGROUND, MUTED)),
-        segment(
-            format!(" {} ", app.identity()),
-            style(FOREGROUND, MUTED).add_modifier(bold),
-        ),
+        Segment {
+            hit: Some(Hit::Server),
+            ..segment(
+                format!(" {} ", app.identity()),
+                style(FOREGROUND, MUTED).add_modifier(bold),
+            )
+        },
         segment(ARROW_RIGHT, style(MUTED, Color::Reset)),
     ]
 }

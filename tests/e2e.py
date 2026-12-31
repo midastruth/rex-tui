@@ -158,6 +158,15 @@ def scenario(t: Harness) -> None:
     t.expect("ctrl-x kills it", r"0/0")
     t.keys("Escape")
 
+    t.mouse("<0;3;30M", "<0;3;30m")
+    t.expect("clicking the session name lists sessions", r"┌ Sessions ")
+    t.expect("the list has the current session", r"▌ work \(attached\)")
+    t.mouse("<0;1;5M", "<0;1;5m")
+    t.expect("clicking beside the list closes it", r"^[^┌]*$", line=1)
+    t.mouse("<0;14;30M", "<0;14;30m")
+    t.expect("clicking the user name lists servers", r"┌ Rex servers ")
+    t.mouse("<0;1;5M", "<0;1;5m")
+
     t.prefix("C")
     t.status("prefix C creates a session", r"^ (?!work)\S+:0\.1 ")
     t.keys("exit", "Enter")

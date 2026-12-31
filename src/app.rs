@@ -104,6 +104,8 @@ pub struct Output {
 #[derive(Clone, Debug)]
 pub enum Hit {
     Window(String),
+    Session,
+    Server,
     AgentLauncher,
     AgentPicker,
     Detach,
@@ -1441,6 +1443,18 @@ impl App {
             _ => 0,
         };
         self.dirty = true;
+        if row.is_none() && event.kind == MouseEventKind::Down(MouseButton::Left) {
+            // A click beside a list closes it.
+            let outside = match &self.overlay {
+                Some(Overlay::LaunchMenu(_)) => true,
+                Some(Overlay::Picker(_)) => !ui::picker_areas(self.area).0.contains(position),
+                _ => false,
+            };
+            if outside {
+                self.overlay = None;
+                return;
+            }
+        }
         match &mut self.overlay {
             Some(Overlay::LaunchMenu(_)) => {
                 if let Some(row) = row {
@@ -1472,6 +1486,8 @@ impl App {
         if button == MouseButton::Left {
             match self.hit_at(position) {
                 Some(Hit::Window(window_id)) => return self.focus_window(&window_id),
+                Some(Hit::Session) => return self.perform(Action::ChooseSession),
+                Some(Hit::Server) => return self.perform(Action::ChooseServer),
                 Some(Hit::AgentLauncher) => return self.perform(Action::AgentLauncher),
                 Some(Hit::AgentPicker) => return self.perform(Action::AgentPicker),
                 Some(Hit::Detach) => return self.perform(Action::Detach),
