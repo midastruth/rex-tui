@@ -1,7 +1,7 @@
 //! Coding-agent state, with the same names, order and icons as tmux-argos.
 //! Rex servers track OSC 7501 program status themselves, so no daemon is needed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -66,6 +66,8 @@ pub struct Agent {
 #[derive(Default)]
 pub struct Agents {
     pub by_block: HashMap<String, Agent>,
+    /// Blocks that still report work as done after the person has seen it.
+    seen: HashSet<String>,
 }
 
 impl Agents {
@@ -91,7 +93,7 @@ impl Agents {
             .iter()
             .find_map(|field| known_tool(foreground[field].as_str()));
         let Some(tool) = reported.or(running) else {
-            self.by_block.remove(block_id);
+            self.remove(block_id);
             return;
         };
         let root = records
@@ -106,8 +108,13 @@ impl Agents {
         };
         let previous = self.by_block.get(block_id);
         let was = previous.map_or(State::Unknown, |agent| agent.state);
+        if reported != State::Done {
+            self.seen.remove(block_id);
+        } else if visible {
+            self.seen.insert(block_id.to_string());
+        }
         let state = match (reported, was) {
-            (State::Done, _) if visible => State::Idle,
+            (State::Done, _) if self.seen.contains(block_id) => State::Idle,
             (State::Idle, State::Working | State::Blocked | State::Done) if !visible => State::Done,
             (state, _) => state,
         };
@@ -124,13 +131,28 @@ impl Agents {
         self.by_block.insert(block_id.to_string(), agent);
     }
 
-    pub fn mark_seen(&mut self, block_id: &str) {
-        if let Some(agent) = self.by_block.get_mut(block_id)
-            && agent.state == State::Done
-        {
-            agent.state = State::Idle;
-            agent.changed = Instant::now();
+    /// Returns whether there was finished work that had not been seen.
+    pub fn mark_seen(&mut self, block_id: &str) -> bool {
+        let Some(agent) = self.by_block.get_mut(block_id) else {
+            return false;
+        };
+        if agent.state != State::Done {
+            return false;
         }
+        agent.state = State::Idle;
+        agent.changed = Instant::now();
+        self.seen.insert(block_id.to_string());
+        true
+    }
+
+    pub fn remove(&mut self, block_id: &str) {
+        self.by_block.remove(block_id);
+        self.seen.remove(block_id);
+    }
+
+    /// Forget the agents, but not what the person has seen of them.
+    pub fn clear(&mut self) {
+        self.by_block.clear();
     }
 
     fn count(&self, state: State) -> usize {
@@ -249,6 +271,23 @@ mod tests {
         let mut agents = Agents::default();
         report(&mut agents, "working", true);
         assert_eq!(report(&mut agents, "done", true), State::Idle);
+    }
+
+    #[test]
+    fn seen_work_stays_seen_while_it_is_reported() {
+        let mut agents = Agents::default();
+        report(&mut agents, "working", true);
+        report(&mut agents, "done", true);
+        assert_eq!(report(&mut agents, "done", false), State::Idle);
+        // The next work that finishes is news again.
+        report(&mut agents, "working", false);
+        assert_eq!(report(&mut agents, "done", false), State::Done);
+        assert!(agents.mark_seen("b"));
+        assert!(!agents.mark_seen("b"));
+        assert_eq!(report(&mut agents, "done", false), State::Idle);
+        // After a lost connection too.
+        agents.clear();
+        assert_eq!(report(&mut agents, "done", false), State::Idle);
     }
 
     #[test]
