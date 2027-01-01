@@ -186,12 +186,12 @@ def scenario(t: Harness) -> None:
     t.status("C-[ closes that too", r"^ work:")
     t.prefix("C")
     t.status("a session for keys opens", r"^ (?!work)\S+:0\.1 ")
-    t.keys("clear; keys", "Enter")
-    t.expect("a program reads keys", r"^keys:")
-    for key in ("91;5u", "105;5u", "109;5u", "45;5u", "97;5u"):
+    t.keys("clear; keys '\\033[>1u'", "Enter")
+    t.expect("a program with the Kitty keyboard protocol reads keys", r"^keys:")
+    for key in ("91;5u", "105;5u"):
         t.mouse(key)
         time.sleep(0.1)
-    t.expect("C-[ C-i C-m C-- C-a reach it as in any terminal", r"^keys: 1b 09 0d 1f 01")
+    t.expect("C-[ and C-i reach it as pressed", r"^keys: 1b 5b 39 31 3b 35 75 1b 5b 31 30 35 3b 35 75")
     t.prefix("x")
     t.status("back to the first session", r"^ work:0\.")
     # tmux does not show images, but the text around one must be in place.

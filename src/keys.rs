@@ -405,8 +405,8 @@ pub fn normalize(event: KeyEvent) -> (KeyCode, KeyModifiers) {
 }
 
 /// Some keys with Ctrl are the same key as another in older keyboard protocols.
-/// Where no one asked to tell them apart, they have to stay the same: for the
-/// keys here, and for a program in a pane, to which Rex would send nothing.
+/// They stay the same for rex-tui's own keys. A program in a pane gets the key
+/// as pressed, and Rex decides what to send.
 pub fn merge(event: KeyEvent) -> KeyEvent {
     let (code, mut modifiers) = normalize(event);
     let code = match code {

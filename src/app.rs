@@ -1410,14 +1410,11 @@ impl App {
         let Some((_, block_id)) = self.focused() else {
             return;
         };
-        let pane = self.panes.get(&block_id);
-        if pane.is_some_and(Pane::in_copy_mode) {
+        if self.panes.get(&block_id).is_some_and(Pane::in_copy_mode) {
             self.copy_mode_key(&block_id, merged);
-        } else if pane.is_some_and(Pane::tells_keys_apart) {
-            self.send_key(event);
-        } else {
-            self.send_key(merged);
+            return;
         }
+        self.send_key(event);
     }
 
     /// Stop waiting for the key after the prefix. Returns whether it was awaited.

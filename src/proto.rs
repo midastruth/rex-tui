@@ -183,7 +183,6 @@ impl Connection {
         let args = json!({
             "format": "vt", "max_bytes": PART, "extra_modes": true, "extra_cursor": true,
             "extra_style": true, "extra_scrolling_region": true, "extra_charsets": true,
-            "extra_kitty_keyboard": true,
         });
         let mut reply = self
             .terminal_call(session_id, block_id, "format", args)
