@@ -782,15 +782,32 @@ fn draw_hints(app: &App, buffer: &mut Buffer, drawn: &mut Drawn) {
     }
 }
 
+/// Where telescope.nvim's `ivy` theme, which cosmos-nvim uses, puts its lists.
+/// The status line stays visible.
+fn bottom_panel(area: Rect) -> Rect {
+    let room = area.height.saturating_sub(1);
+    let height = (area.height * 2 / 3)
+        .clamp(12, BOTTOM_PANEL_HEIGHT)
+        .min(room);
+    Rect {
+        y: area.y + room - height,
+        height,
+        ..area
+    }
+}
+
 /// The picker's box, its list, and its preview; also used to size previews.
-pub fn picker_areas(area: Rect) -> (Rect, Rect, Rect) {
-    let frame = centered(area, 90, 90);
+pub fn picker_areas(kind: PickerKind, area: Rect) -> (Rect, Rect, Rect) {
+    let (frame, preview_percent) = match kind {
+        PickerKind::AllSessions => (bottom_panel(area), 50),
+        _ => (centered(area, 90, 90), 62),
+    };
     let content = inner(frame);
     // A narrow terminal has room for the list only.
     let preview_width = if content.width < MIN_PREVIEW_WIDTH {
         0
     } else {
-        (u32::from(content.width) * 62 / 100) as u16
+        (u32::from(content.width) * preview_percent / 100) as u16
     };
     let list = Rect {
         width: content.width - preview_width,
@@ -804,6 +821,8 @@ pub fn picker_areas(area: Rect) -> (Rect, Rect, Rect) {
     (frame, list, preview)
 }
 
+const BOTTOM_PANEL_HEIGHT: u16 = 25;
+
 const SERVER_HELP: [&str; 7] = [
     "Type an address to connect to it:",
     "  ssh://user@host",
@@ -815,10 +834,11 @@ const SERVER_HELP: [&str; 7] = [
 ];
 
 fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Drawn) {
-    let (frame, list, preview) = picker_areas(area);
+    let (frame, list, preview) = picker_areas(picker.kind, area);
     let title = match picker.kind {
         PickerKind::Agents => " Agent sessions ",
         PickerKind::Sessions => " Sessions ",
+        PickerKind::AllSessions => " All sessions ",
         PickerKind::Windows => " Windows ",
         PickerKind::Servers => " Rex servers ",
     };
@@ -894,8 +914,16 @@ fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Dra
     let words = picker.words();
     let text_width = matches.iter().map(|row| row.text.width()).max();
     let text_width = text_width.unwrap_or(0) as u16;
-    // A line stays free above the keys.
-    let visible = usize::from(list.height.saturating_sub(4)).max(1);
+    let notes = picker.notes.len().min(usize::from(list.height / 3));
+    // Many themes have a `MUTED` too close to the background to read.
+    let note_style = popup_style().add_modifier(Modifier::DIM);
+    for (index, note) in picker.notes.iter().take(notes).enumerate() {
+        let line = row(list.height - 1 - (notes - index) as u16);
+        put_cut(buffer, line, 2, note, note_style);
+    }
+    // A line stays free above the keys, or above the notes.
+    let visible = usize::from(list.height.saturating_sub(4)).saturating_sub(notes);
+    let visible = visible.max(1);
     let first = (picker.selected + 1).saturating_sub(visible);
     for (index, entry) in matches.iter().enumerate().skip(first).take(visible) {
         let line = row(2 + (index - first) as u16);

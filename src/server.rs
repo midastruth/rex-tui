@@ -110,6 +110,12 @@ impl Server {
         Ok(host)
     }
 
+    /// Whether both lead to the same server, whatever their names.
+    pub fn shares_address(&self, other: &Self) -> bool {
+        let mut endpoints = self.endpoints.iter();
+        self == other || endpoints.any(|endpoint| other.endpoints.contains(endpoint))
+    }
+
     pub fn is_remote(&self) -> bool {
         self.endpoints
             .iter()

@@ -126,11 +126,11 @@ pub enum ConfirmAction {
     },
     Session {
         session_id: String,
+        /// Where it is, if not on the current server.
+        server: Option<Server>,
     },
     /// Agents that were not busy, as sessions and blocks.
-    Agents {
-        targets: Vec<(String, String)>,
-    },
+    Agents { targets: Vec<(String, String)> },
 }
 
 /// What a right click on the session name offers. The letters are the ones the
@@ -155,6 +155,8 @@ pub struct LaunchMenu {
 pub enum PickerKind {
     Agents,
     Sessions,
+    /// Those of every server.
+    AllSessions,
     Windows,
     Servers,
 }
@@ -175,6 +177,7 @@ pub struct PickerRow {
     pub killable: bool,
     /// Bulk kill leaves working and blocked agents alone.
     pub protected: bool,
+    /// The server to go to, if not the current one.
     pub server: Option<ServerRow>,
 }
 
@@ -191,6 +194,10 @@ pub struct Picker {
     pub rows: Vec<PickerRow>,
     pub selected: usize,
     pub preview: Option<(String, Term<VoidListener>)>,
+    /// Nobody chose the selected row yet.
+    pub untouched: bool,
+    /// Shown below the rows.
+    pub notes: Vec<String>,
 }
 
 impl Picker {
@@ -202,6 +209,8 @@ impl Picker {
             rows: Vec::new(),
             selected: 0,
             preview: None,
+            untouched: true,
+            notes: Vec::new(),
         }
     }
 

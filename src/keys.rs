@@ -54,6 +54,8 @@ pub enum Action {
     KillSession,
     StepSession(i32),
     ChooseSession,
+    /// From the sessions of every server.
+    ChooseAnySession,
     ChooseWindow,
     ChooseServer,
     Detach,
@@ -102,7 +104,7 @@ use Direction::*;
 
 pub const BINDINGS: &[Binding] = &[
     // Prefix, config and help
-    prefix("C-Space", SendPrefix, "Send prefix"),
+    prefix("b", SendPrefix, "Send prefix"),
     prefix("q", ReloadConfig, "Reload Rex configuration"),
     prefix("?", Help, "Show keybindings"),
     // Panes
@@ -231,6 +233,11 @@ pub const BINDINGS: &[Binding] = &[
     prefix("<", SwapWindow(-1), "Move window left"),
     prefix(">", SwapWindow(1), "Move window right"),
     // Sessions
+    prefix(
+        "C-Space",
+        ChooseAnySession,
+        "Choose a session on any server",
+    ),
     prefix("R", RenameSession, "Rename session"),
     prefix("$", RenameSession, "Rename session"),
     prefix("C", NewSession, "Create session"),
@@ -280,7 +287,7 @@ impl Action {
             RenameWindow | NewWindow | KillWindow | SelectWindow(_) | StepWindow(_)
             | SwapWindow(_) | LastWindow | ChooseWindow => "Windows",
             RenameSession | NewSession | KillSession | StepSession(_) | ChooseSession
-            | ChooseServer | Detach | UndoClose => "Sessions",
+            | ChooseAnySession | ChooseServer | Detach | UndoClose => "Sessions",
             Action::CopyMode | CopyModePageUp | Paste => "Copy and paste",
             FileManager | HunkDiff | Nvim | FindFiles | PiPopup => "Tools",
             AgentPicker | AgentLauncher => "Agents",
@@ -343,6 +350,7 @@ pub fn hints(popup: bool, managed: bool) -> Vec<Hint> {
             KillOtherPanes => "Kill other panes",
             SwapPane { next: false } => "Swap with previous",
             SwapPane { next: true } => "Swap with next",
+            ChooseAnySession => "All sessions",
             ChooseServer => "Choose a server",
             UndoClose => "Reopen last closed",
             Action::CopyMode => "Copy mode",
@@ -616,7 +624,7 @@ mod tests {
     fn hints_cover_every_action_after_the_prefix() {
         let hints = hints(false, false);
         let keys: Vec<&str> = hints.iter().map(|hint| hint.key).collect();
-        assert_eq!(keys[..6], ["0…9", "a", "c", "C", "d", "e"]);
+        assert_eq!(keys[..6], ["0…9", "a", "b", "c", "C", "d"]);
         assert_eq!(keys[keys.len() - 3..], ["C-Space", "PageUp", "Tab"]);
         let mut actions = Vec::new();
         for binding in BINDINGS.iter().filter(|binding| binding.needs_prefix) {
