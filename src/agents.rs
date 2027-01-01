@@ -162,6 +162,15 @@ impl Agents {
             .count()
     }
 
+    /// What the agent in a session that needs attention most does.
+    pub fn state_of(&self, session_id: &str) -> Option<State> {
+        let agents = self.by_block.values();
+        agents
+            .filter(|agent| agent.session_id == session_id && agent.state != State::Unknown)
+            .map(|agent| agent.state)
+            .min_by_key(|state| state.rank())
+    }
+
     pub fn any_working(&self) -> bool {
         self.count(State::Working) > 0
     }

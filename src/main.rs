@@ -1,6 +1,7 @@
 mod agents;
 mod app;
 mod clusters;
+mod elsewhere;
 mod graphics;
 mod keys;
 mod layout;
@@ -36,6 +37,7 @@ use ratatui::layout::Rect;
 use tokio::sync::mpsc;
 
 use crate::app::{App, Message, Opened, OuterTerminal, Output, cell_size, list_sessions};
+use crate::elsewhere::Elsewhere;
 use crate::graphics::Uploads;
 use crate::outer::Outer;
 use crate::server::Server;
@@ -138,7 +140,7 @@ async fn run() -> Result<()> {
     if server.is_remote() {
         eprintln!("Connecting to {}…", server.name);
     }
-    let mut opened = Opened::open(server).await?;
+    let mut opened = Opened::open(server, true).await?;
     match request {
         Request::Attach(None) => opened.show_first_session().await?,
         Request::Attach(Some(name)) => {
@@ -171,30 +173,35 @@ async fn run() -> Result<()> {
         let mut uploads = Uploads::default();
         let mut terminal = Terminal::new(Outer::new(stdout()))?;
         let mut input = EventStream::new();
-        // Each server gets a fresh state, so nothing of the last one is left.
+        let mut elsewhere = Elsewhere::default();
+        // Each server gets a fresh state, so nothing of the last one is left but
+        // what the list of all sessions needs.
         loop {
             let session_id = opened.session_id.clone();
             let (output, output_receiver) = mpsc::channel(64);
-            let (mut app, messages) = App::new(opened, output, area, outer);
+            let (mut app, mut messages) = App::new(opened, output, area, outer, elsewhere);
             app.start(&session_id).await?;
             let end = event_loop(
                 &mut app,
                 &mut terminal,
                 &mut uploads,
                 &mut input,
-                messages,
+                &mut messages,
                 output_receiver,
             )
             .await?;
             area = app.area;
             outer = app.outer;
-            app.close().await;
             match end {
                 End::Exit(farewell) => {
+                    app.close().await;
                     uploads.keep(&mut stdout(), &HashSet::new())?;
                     break farewell;
                 }
-                End::Switch(next) => opened = *next,
+                End::Switch(next) => {
+                    elsewhere = app.leave(messages);
+                    opened = *next;
+                }
             }
         }
     };
@@ -213,7 +220,7 @@ async fn event_loop(
     terminal: &mut Terminal<Outer<std::io::Stdout>>,
     uploads: &mut Uploads,
     input: &mut EventStream,
-    mut messages: mpsc::UnboundedReceiver<Message>,
+    messages: &mut mpsc::UnboundedReceiver<Message>,
     mut output: mpsc::Receiver<Output>,
 ) -> Result<End> {
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;

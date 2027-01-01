@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::term::TermMode;
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
 use crate::agents::{self, Agents, LAUNCHABLE, OLD_SHARED_SESSION, SESSION_PREFIX, State};
+use crate::elsewhere::{self, Elsewhere, Peer, Survey};
 use crate::keys::{self, Action, Direction};
 use crate::layout::{Border, PlacedLayer, SessionView, Window, centered, inner};
 use crate::overlay::{
@@ -90,6 +91,13 @@ pub enum Message {
     Reconnecting(String),
     Reconnected(Box<Result<(Link, Connection)>>),
     Hosts(Vec<Server>),
+    /// Which server process this is.
+    Instance(String),
+    /// What another server holds, and the connection to it if that is new.
+    Looked {
+        server: Server,
+        result: Box<Result<(Option<Opened>, Survey)>>,
+    },
     ServerReady(Box<Opened>),
     ServerFailed(String),
 }
@@ -157,7 +165,8 @@ pub struct App {
     connection: Connection,
     server: Server,
     pub link: Link,
-    hosts: Vec<Server>,
+    pub elsewhere: Elsewhere,
+    instance: String,
     connecting: bool,
     messages: mpsc::UnboundedSender<Message>,
     output: mpsc::Sender<Output>,
@@ -207,13 +216,16 @@ impl App {
         output: mpsc::Sender<Output>,
         area: Rect,
         outer: OuterTerminal,
+        mut elsewhere: Elsewhere,
     ) -> (Self, mpsc::UnboundedReceiver<Message>) {
         let now = Instant::now();
+        elsewhere.arrived(&opened.server);
         let app = Self {
             connection: opened.connection,
             server: opened.server,
             link: opened.link,
-            hosts: Vec::new(),
+            elsewhere,
+            instance: String::new(),
             connecting: false,
             messages: opened.messages,
             output,
@@ -289,7 +301,15 @@ impl App {
     where
         F: Future<Output = Result<Option<Message>>> + Send + 'static,
     {
-        let work = work(self.connection.clone());
+        self.background_on(self.connection.clone(), work);
+    }
+
+    /// The same, with the connection to another server.
+    fn background_on<F>(&self, connection: Connection, work: impl FnOnce(Connection) -> F)
+    where
+        F: Future<Output = Result<Option<Message>>> + Send + 'static,
+    {
+        let work = work(connection);
         let messages = self.messages.clone();
         tokio::spawn(async move {
             match work.await {
@@ -710,7 +730,21 @@ impl App {
             }
             Message::Reconnected(result) => self.reconnected(*result),
             Message::Hosts(hosts) => {
-                self.hosts = hosts;
+                self.elsewhere.hosts = hosts;
+                self.elsewhere.update_peers(&self.server);
+                if self.lists_all_sessions() {
+                    self.look_elsewhere();
+                }
+                self.refresh_picker();
+            }
+            Message::Instance(instance) => {
+                self.instance = instance;
+                self.refresh_picker();
+            }
+            Message::Looked { server, result } => {
+                if let Some(peer) = self.elsewhere.peer(&server) {
+                    peer.looked(*result);
+                }
                 self.refresh_picker();
             }
             Message::ServerReady(opened) => self.switch = Some(opened),
@@ -923,6 +957,7 @@ impl App {
         } else {
             self.close_views_from(1);
         }
+        self.elsewhere.session_shown(&session.session_id);
         self.views.push(ViewState {
             session,
             popup,
@@ -1139,9 +1174,33 @@ impl App {
 
     /// End this client at the server, so that it doesn't wait for a reconnect.
     pub async fn close(self) {
+        self.elsewhere.close();
         self.connection.close();
         // The close frame needs the tunnel, so keep that open for a moment.
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    /// Leave for another server. This one stays connected, for the list of all
+    /// sessions and a quick way back.
+    pub fn leave(mut self, receiver: mpsc::UnboundedReceiver<Message>) -> Elsewhere {
+        self.close_views_from(0);
+        self.elsewhere.left(Peer {
+            opened: self.connected.then(|| Opened {
+                server: self.server.clone(),
+                link: self.link,
+                connection: self.connection,
+                session_id: String::new(),
+                messages: self.messages,
+                receiver,
+            }),
+            instance: self.instance,
+            sessions: self.sessions,
+            views: self.session_views,
+            directories: self.directories,
+            agents: self.agents,
+            ..Peer::new(self.server)
+        });
+        self.elsewhere
     }
 
     // ── Time ────────────────────────────────────────────────────────────────
@@ -1233,9 +1292,14 @@ impl App {
                 match picker.kind {
                     PickerKind::Agents => self.refresh_picker(),
                     PickerKind::Sessions => self.refresh_session_views(),
+                    PickerKind::AllSessions => {
+                        self.refresh_session_views();
+                        self.look_elsewhere();
+                    }
                     _ => {}
                 }
             }
+            self.elsewhere.close_unused();
         }
     }
 
@@ -1572,6 +1636,7 @@ impl App {
                 _ => {}
             },
             Overlay::Picker(picker) => {
+                picker.untouched = false;
                 match code {
                     _ if toggles_picker => {
                         self.overlay = None;
@@ -1696,7 +1761,10 @@ impl App {
             // A click beside a list closes it.
             let outside = match &self.overlay {
                 Some(Overlay::LaunchMenu(_) | Overlay::SessionMenu(_)) => true,
-                Some(Overlay::Picker(_)) => !ui::picker_areas(self.area).0.contains(position),
+                Some(Overlay::Picker(picker)) => {
+                    let (frame, ..) = ui::picker_areas(picker.kind, self.area);
+                    !frame.contains(position)
+                }
                 _ => false,
             };
             if outside {
@@ -1720,6 +1788,7 @@ impl App {
                 }
             }
             Some(Overlay::Picker(picker)) => {
+                picker.untouched &= row.is_none() && step == 0;
                 if let Some(row) = row {
                     // The first click selects and previews, the second opens.
                     if picker.selected == row {
@@ -2099,7 +2168,8 @@ impl App {
             Action::NewSession => self.create_session(None, None, None, None),
             Action::KillSession => {
                 let question = format!("kill-session {label}? (y/n) ");
-                self.ask(&question, ConfirmAction::Session { session_id });
+                let server = None;
+                self.ask(&question, ConfirmAction::Session { session_id, server });
             }
             Action::StepSession(step) => {
                 let count = self.sessions.len() as i32;
@@ -2113,9 +2183,21 @@ impl App {
             Action::ChooseWindow => self.open_picker(PickerKind::Windows),
             Action::ChooseServer => {
                 self.open_picker(PickerKind::Servers);
-                self.background(|_| async {
-                    Ok(Some(Message::Hosts(server::saved_hosts().await?)))
+                self.refresh_hosts();
+            }
+            Action::ChooseAnySession => {
+                // Try those again that could not be reached.
+                for peer in &mut self.elsewhere.peers {
+                    peer.problem = None;
+                }
+                self.background(|connection| async move {
+                    Ok(Some(Message::Instance(
+                        elsewhere::instance(&connection).await?,
+                    )))
                 });
+                self.look_elsewhere();
+                self.refresh_hosts();
+                self.open_picker(PickerKind::AllSessions);
             }
             Action::Detach => {
                 if self.views.len() > 1 {
@@ -2322,7 +2404,19 @@ impl App {
                     }),
                 );
             }
-            ConfirmAction::Session { session_id } => self.destroy_session(&session_id),
+            ConfirmAction::Session { session_id, server } => match server {
+                None => self.destroy_session(&session_id),
+                Some(server) => {
+                    let request = json!({"session_id": session_id});
+                    let Some(connection) = self.connection_to(&server) else {
+                        return;
+                    };
+                    self.background_on(connection, |connection| async move {
+                        connection.call("session.destroy", request).await?;
+                        Ok(None)
+                    });
+                }
+            },
             ConfirmAction::Agents { targets } => {
                 for (session_id, block_id) in targets {
                     // An agent may have started working since the question.
@@ -2424,9 +2518,11 @@ impl App {
                         && (row.window_id.is_none() || row.window_id == view.active_window_id)
                 })
             });
-            picker.selected = current.unwrap_or(0);
+            if kind != PickerKind::AllSessions {
+                picker.selected = current.unwrap_or(0);
+            }
         }
-        if kind == PickerKind::Sessions {
+        if matches!(kind, PickerKind::Sessions | PickerKind::AllSessions) {
             self.refresh_session_views();
         }
         self.request_preview();
@@ -2440,11 +2536,23 @@ impl App {
         let rows = match picker.kind {
             PickerKind::Agents => self.agent_rows(),
             PickerKind::Sessions => self.session_rows(),
+            PickerKind::AllSessions => self.all_session_rows(),
             PickerKind::Windows => self.window_rows(),
             PickerKind::Servers => self.server_rows(&picker.query.text),
         };
+        let notes = match picker.kind {
+            PickerKind::AllSessions => self.missing_servers(),
+            _ => Vec::new(),
+        };
         if let Some(Overlay::Picker(picker)) = &mut self.overlay {
             picker.set_rows(rows);
+            picker.notes = notes;
+            if picker.kind == PickerKind::AllSessions && picker.untouched {
+                // The current session is first, and the one before it second.
+                // Once there is a second row, keep to it.
+                picker.selected = usize::from(picker.rows.len() > 1);
+                picker.untouched = picker.selected == 0;
+            }
             self.dirty = true;
         }
     }
@@ -2508,13 +2616,7 @@ impl App {
     }
 
     fn short_path(&self, path: &str) -> String {
-        let home = &self.link.home;
-        match path.strip_prefix(home.as_str()) {
-            Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
-                format!("~{rest}")
-            }
-            _ => path.to_string(),
-        }
+        short_path(path, &self.link.home)
     }
 
     /// Where a terminal is, for the line above its preview.
@@ -2533,11 +2635,7 @@ impl App {
 
     /// What the agent in a session that needs attention most does.
     fn session_state(&self, session_id: &str) -> Option<State> {
-        let agents = self.agents.by_block.values();
-        agents
-            .filter(|agent| agent.session_id == session_id && agent.state != State::Unknown)
-            .map(|agent| agent.state)
-            .min_by_key(|state| state.rank())
+        self.agents.state_of(session_id)
     }
 
     fn session_rows(&self) -> Vec<PickerRow> {
@@ -2566,6 +2664,103 @@ impl App {
                 server: None,
             })
             .collect()
+    }
+
+    /// The sessions of every server, the last shown first.
+    fn all_session_rows(&self) -> Vec<PickerRow> {
+        let mut rows: Vec<(String, PickerRow)> = self
+            .session_rows()
+            .into_iter()
+            .map(|row| (self.server.name.clone(), row))
+            .collect();
+        for peer in self.elsewhere.distinct_peers(&self.instance) {
+            let name = &peer.server.name;
+            let home = peer.opened.as_ref().map_or("", |opened| &opened.link.home);
+            for (session_id, label) in &peer.sessions {
+                let view = peer.views.get(session_id);
+                let block_id = view.and_then(SessionView::focused_block);
+                let directory = block_id.and_then(|block| peer.directories.get(block));
+                let path = directory.map_or(String::new(), |path| short_path(path, home));
+                let row = PickerRow {
+                    text: label.clone(),
+                    detail: view.map_or(String::new(), |view| count(view.windows.len(), "window")),
+                    state: peer.agents.state_of(session_id),
+                    heading: format!("{name}: {path}"),
+                    session_id: session_id.clone(),
+                    window_id: None,
+                    block_id: block_id.map(str::to_string),
+                    killable: true,
+                    protected: false,
+                    server: Some(ServerRow {
+                        server: peer.server.clone(),
+                        save: None,
+                    }),
+                };
+                rows.push((name.clone(), row));
+            }
+        }
+        let shown = self.top().map(|view| &view.session.session_id);
+        rows.sort_by_key(|(_, row)| {
+            let is_shown = Some(&row.session_id) == shown;
+            (!is_shown, self.elsewhere.age(&row.session_id))
+        });
+        // One long name must not push every server out of view.
+        let widths = rows.iter().map(|(_, row)| row.text.width());
+        let longest = widths.filter(|width| *width <= 24).max().unwrap_or(0);
+        rows.into_iter()
+            .map(|(server, mut row)| {
+                let gap = longest.saturating_sub(row.text.width()) + 2;
+                row.text = format!("{}{}{server}", row.text, " ".repeat(gap));
+                row
+            })
+            .collect()
+    }
+
+    /// The servers whose sessions are not in the list, and why.
+    fn missing_servers(&self) -> Vec<String> {
+        let peers = self.elsewhere.peers.iter();
+        peers
+            .filter_map(|peer| {
+                let name = &peer.server.name;
+                match &peer.problem {
+                    Some(problem) => Some(format!("{name}: {}", short_reason(problem))),
+                    None if peer.opened.is_none() => Some(format!("{name}: connecting…")),
+                    None => None,
+                }
+            })
+            .collect()
+    }
+
+    fn lists_all_sessions(&self) -> bool {
+        matches!(&self.overlay, Some(Overlay::Picker(picker)) if picker.kind == PickerKind::AllSessions)
+    }
+
+    fn refresh_hosts(&self) {
+        self.background(|_| async { Ok(Some(Message::Hosts(server::saved_hosts().await?))) });
+    }
+
+    /// Learn what the other servers hold, except those that failed just now.
+    fn look_elsewhere(&mut self) {
+        self.elsewhere.used();
+        for peer in &mut self.elsewhere.peers {
+            if peer.busy || peer.problem.is_some() {
+                continue;
+            }
+            peer.busy = true;
+            let server = peer.server.clone();
+            let connection = peer.opened.as_ref().map(|opened| opened.connection.clone());
+            let messages = self.messages.clone();
+            tokio::spawn(async move {
+                let result = Box::new(elsewhere::look(server.clone(), connection).await);
+                let _ = messages.send(Message::Looked { server, result });
+            });
+        }
+    }
+
+    /// The open connection to another server.
+    fn connection_to(&mut self, server: &Server) -> Option<Connection> {
+        let opened = self.elsewhere.peer(server)?.opened.as_ref()?;
+        Some(opened.connection.clone())
     }
 
     fn block_to_preview(&self, session_id: &str) -> Option<String> {
@@ -2619,7 +2814,8 @@ impl App {
             protected: false,
             server: Some(ServerRow { server, save }),
         };
-        let known = std::iter::once(Server::this_machine()).chain(self.hosts.iter().cloned());
+        let known =
+            std::iter::once(Server::this_machine()).chain(self.elsewhere.hosts.iter().cloned());
         let mut rows: Vec<PickerRow> = known
             .map(|server| {
                 let current = if server == self.server {
@@ -2651,8 +2847,9 @@ impl App {
         rows
     }
 
-    /// Connect to another server; this one stays on screen until that works.
-    fn connect_to(&mut self, row: ServerRow) {
+    /// Go to another server, to its first session if none is named. This one
+    /// stays on screen until that works.
+    fn connect_to(&mut self, row: ServerRow, session_id: Option<String>) {
         if self.connecting {
             self.notice("Still connecting to another server");
             return;
@@ -2664,12 +2861,17 @@ impl App {
         let text = format!("Connecting to {}…", row.server.name);
         self.message = Some((text, Instant::now() + Duration::from_secs(60)));
         let messages = self.messages.clone();
+        let peer = self.elsewhere.peer(&row.server);
+        let ready = peer.and_then(|peer| peer.opened.take());
         tokio::spawn(async move {
             let opened = async {
+                if let Some(session_id) = session_id {
+                    return open_session(row.server, ready, session_id).await;
+                }
                 if let Some((name, address)) = &row.save {
                     server::save_host(name, address).await?;
                 }
-                let mut opened = Opened::open(row.server).await?;
+                let mut opened = Opened::open(row.server, true).await?;
                 opened.show_first_session().await?;
                 anyhow::Ok(opened)
             };
@@ -2701,7 +2903,12 @@ impl App {
             picker.preview = None;
         }
         let Some(row) = row else { return };
-        self.background(|connection| async move {
+        let connection = match &row.server {
+            Some(row) => self.connection_to(&row.server),
+            None => Some(self.connection.clone()),
+        };
+        let Some(connection) = connection else { return };
+        self.background_on(connection, |connection| async move {
             // The preview is a convenience: a session that just ended has none.
             let block_id = match row.block_id {
                 Some(block_id) => block_id,
@@ -2748,7 +2955,8 @@ impl App {
         self.overlay = None;
         self.dirty = true;
         if let Some(server) = row.server {
-            self.connect_to(server);
+            let session_id = (kind == PickerKind::AllSessions).then_some(row.session_id);
+            self.connect_to(server, session_id);
             return;
         }
         if let Some(window_id) = row.window_id {
@@ -2793,6 +3001,7 @@ impl App {
         let Some(row) = picker.current().cloned() else {
             return;
         };
+        let is_session = matches!(picker.kind, PickerKind::Sessions | PickerKind::AllSessions);
         if let Some(window_id) = row.window_id {
             self.fire(
                 "session.close_window",
@@ -2800,13 +3009,30 @@ impl App {
                     "session_id": row.session_id, "window_id": window_id, "undoable": true,
                 }),
             );
-        } else if picker.kind == PickerKind::Sessions && self.has_agents(&row.session_id) {
+        } else if let (PickerKind::AllSessions, Some(there)) = (picker.kind, row.server) {
+            // Nothing there can bring it back.
+            let sessions = self
+                .elsewhere
+                .peer(&there.server)
+                .map(|peer| &peer.sessions);
+            let session = sessions.and_then(|sessions| {
+                let mut sessions = sessions.iter();
+                sessions.find(|(id, _)| *id == row.session_id)
+            });
+            let label = session.map_or("", |(_, label)| label);
+            let question = format!("kill-session {label} on {}? (y/n) ", there.server.name);
+            let action = ConfirmAction::Session {
+                session_id: row.session_id,
+                server: Some(there.server),
+            };
+            self.ask(&question, action);
+        } else if is_session && self.has_agents(&row.session_id) {
             // One key would end them all.
             let label = self.label_of(&row.session_id);
             let question = format!("kill-session {label} ({})? (y/n) ", row.detail);
-            let session_id = row.session_id;
-            self.ask(&question, ConfirmAction::Session { session_id });
-        } else if picker.kind == PickerKind::Sessions {
+            let (session_id, server) = (row.session_id, None);
+            self.ask(&question, ConfirmAction::Session { session_id, server });
+        } else if is_session {
             self.destroy_session(&row.session_id);
         } else if row.killable {
             if let Some(block_id) = &row.block_id {
@@ -2843,9 +3069,10 @@ impl App {
 // ── Background work ─────────────────────────────────────────────────────────
 
 impl Opened {
-    pub async fn open(server: Server) -> Result<Self> {
+    /// `start` lets a server that isn't running be started.
+    pub async fn open(server: Server, start: bool) -> Result<Self> {
         let (messages, receiver) = mpsc::unbounded_channel();
-        let (link, connection) = connect(&server, true, &messages).await?;
+        let (link, connection) = connect(&server, start, &messages).await?;
         Ok(Self {
             server,
             link,
@@ -2854,6 +3081,11 @@ impl Opened {
             messages,
             receiver,
         })
+    }
+
+    /// Drop what the server reported so far.
+    pub fn forget_events(&mut self) {
+        while self.receiver.try_recv().is_ok() {}
     }
 
     pub async fn show_first_session(&mut self) -> Result<()> {
@@ -2865,6 +3097,41 @@ impl Opened {
         self.session_id = new_session(&self.connection, label, self.server.is_remote()).await?;
         Ok(())
     }
+}
+
+/// Open a server at one of its sessions, with the connection that is there if it
+/// still works.
+async fn open_session(server: Server, ready: Option<Opened>, session_id: String) -> Result<Opened> {
+    let works = match &ready {
+        Some(opened) => elsewhere::has_session(&opened.connection, &session_id).await,
+        None => Err(anyhow!("not connected")),
+    };
+    let (mut opened, has_session) = match (ready, works) {
+        (Some(opened), Ok(has_session)) => (opened, has_session),
+        _ => {
+            let opened = Opened::open(server, true).await?;
+            let has_session = elsewhere::has_session(&opened.connection, &session_id).await?;
+            (opened, has_session)
+        }
+    };
+    if !has_session {
+        bail!("That session on {} has ended", opened.server.name);
+    }
+    // Its first request here will tell the current state.
+    opened.forget_events();
+    opened.session_id = session_id;
+    Ok(opened)
+}
+
+/// Why a server can't be reached, without the address that a label stands for.
+fn short_reason(problem: &str) -> &str {
+    let reason = problem.split_once("ssh: ").map_or(problem, |(_, ssh)| {
+        ssh.rsplit_once(": ").map_or(ssh, |(_, reason)| reason)
+    });
+    let address_end = reason
+        .strip_prefix("ssh://")
+        .and_then(|r| r.split_once(": "));
+    address_end.map_or(reason, |(_, reason)| reason)
 }
 
 /// The session to show: the one shown before, if it is still there (a restarted
@@ -3154,12 +3421,17 @@ async fn attach(
 
 pub async fn list_sessions(connection: &Connection) -> Result<Vec<(String, String)>> {
     let reply = connection.call("session.list", json!({})).await?;
+    Ok(read_sessions(&reply))
+}
+
+/// The IDs and labels in a reply that lists sessions.
+pub fn read_sessions(reply: &Value) -> Vec<(String, String)> {
     let sessions = reply["sessions"].as_array().cloned().unwrap_or_default();
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
-    Ok(sessions
+    sessions
         .iter()
         .map(|s| (text(&s["session_id"]), text(&s["label"])))
-        .collect())
+        .collect()
 }
 
 /// `chosen` can be absolute, or start from the home directory on the server.
@@ -3246,6 +3518,16 @@ fn count(number: usize, what: &str) -> String {
     format!("{number} {what}{plural}")
 }
 
+/// A path with `~` for the home directory.
+fn short_path(path: &str, home: &str) -> String {
+    match path.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+            format!("~{rest}")
+        }
+        _ => path.to_string(),
+    }
+}
+
 fn base_name(path: &str) -> &str {
     match path.trim_end_matches('/').rsplit('/').next() {
         Some("") | None => "/",
@@ -3303,6 +3585,30 @@ fn write_terminal(sequence: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reason_leaves_out_the_address() {
+        for (problem, reason) in [
+            (
+                "ssh://a@b:22: ssh: connect to host b port 22: Connection refused",
+                "Connection refused",
+            ),
+            (
+                "a@b: Permission denied (publickey). (check that `ssh ssh://a@b` logs in)",
+                "a@b: Permission denied (publickey). (check that `ssh ssh://a@b` logs in)",
+            ),
+            (
+                "ssh://a@b: rex is not installed there",
+                "rex is not installed there",
+            ),
+            (
+                "the Rex server is not running",
+                "the Rex server is not running",
+            ),
+        ] {
+            assert_eq!(short_reason(problem), reason);
+        }
+    }
 
     #[test]
     fn the_pi_directory_can_be_chosen() {

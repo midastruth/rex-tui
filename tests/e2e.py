@@ -527,6 +527,35 @@ def remote_scenario(t: Harness, port: int) -> None:
     hosts = json.loads(t.run("rex", "hosts", "--json"))["hosts"]
     assert [host["host"]["endpoints"] for host in hosts] == [[address]], hosts
 
+    # This machine again, with a server that can't be reached among the hosts.
+    t.run("rex", "hosts", "add", "gone", "ssh://127.0.0.1:1")
+    t.prefix("C-Space")
+    t.expect("the prefix twice lists the sessions of every server, and says which are missing",
+             r"┌ All sessions [\s\S]*far \(attached\) +build [\s\S]*▌ work +this machine [\s\S]*gone: .*refused")
+    t.status("it leaves the status line in view", r"^ far:0\.1 ")
+    t.keys("Enter")
+    t.status("enter at once goes to the session before, on its server", r"^ work:0\.1 .* tester ")
+    t.prefix("C-Space")
+    t.expect("the server that was left is listed too", r"work \(attached\) +this machine [\s\S]*▌ far +build ")
+    t.expect("with a preview of its session", r"│ build: ~[\s\S]*back-42")
+    t.close("escape closes the list")
+    far = {**t.env, "HOME": str(t.home / "remote"), "XDG_RUNTIME_DIR": str(t.home / "remote/run")}
+    subprocess.run(["rex", "new", "spare"], env=far, check=True, capture_output=True)
+    t.prefix("C-Space")
+    t.expect("the list opens again", r"spare +build ")
+    t.keys("build spare")
+    t.expect("a server's name filters too", r"1/\d[\s\S]*▌ spare +build ")
+    t.keys("C-x")
+    t.status("killing there asks first", r"^kill-session spare on build\? \(y/n\)")
+    t.keys("y")
+    t.expect("and then does it", r"0/\d[\s\S]*No matches")
+    t.close("the list closes")
+    t.run("pkill", "-f", f"ssh .*-N .*{re.escape(address)}")
+    t.prefix("C-Space")
+    t.expect("after a broken tunnel the list opens", r"┌ All sessions ")
+    t.keys("far", "Enter")
+    t.status("and its session still can be reached", r"^ far:0\.1 ")
+
     t.keys("C-M-d")
     t.expect("C-M-d detaches", r"detached \(from session far\)")
     assert not list(t.runtime.glob("rex-tui-*")), "a tunnel was left behind"
