@@ -104,7 +104,7 @@ use Direction::*;
 
 pub const BINDINGS: &[Binding] = &[
     // Prefix, config and help
-    prefix("b", SendPrefix, "Send prefix"),
+    prefix("C-Space", SendPrefix, "Send prefix"),
     prefix("q", ReloadConfig, "Reload Rex configuration"),
     prefix("?", Help, "Show keybindings"),
     // Panes
@@ -233,11 +233,7 @@ pub const BINDINGS: &[Binding] = &[
     prefix("<", SwapWindow(-1), "Move window left"),
     prefix(">", SwapWindow(1), "Move window right"),
     // Sessions
-    prefix(
-        "C-Space",
-        ChooseAnySession,
-        "Choose a session on any server",
-    ),
+    prefix("Space", ChooseAnySession, "Choose a session on any server"),
     prefix("R", RenameSession, "Rename session"),
     prefix("$", RenameSession, "Rename session"),
     prefix("C", NewSession, "Create session"),
@@ -624,8 +620,9 @@ mod tests {
     fn hints_cover_every_action_after_the_prefix() {
         let hints = hints(false, false);
         let keys: Vec<&str> = hints.iter().map(|hint| hint.key).collect();
-        assert_eq!(keys[..6], ["0…9", "a", "b", "c", "C", "d"]);
-        assert_eq!(keys[keys.len() - 3..], ["C-Space", "PageUp", "Tab"]);
+        assert_eq!(keys[..6], ["0…9", "a", "c", "C", "d", "e"]);
+        let named = ["C-Space", "PageUp", "Space", "Tab"];
+        assert_eq!(keys[keys.len() - 4..], named);
         let mut actions = Vec::new();
         for binding in BINDINGS.iter().filter(|binding| binding.needs_prefix) {
             let family = matches!(binding.action, Focus(_) | Resize(_) | SelectWindow(_));
