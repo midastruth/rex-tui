@@ -89,8 +89,8 @@ rex-tui -S build
 | `前缀 空格` | 列出所有主机的会话,选中就切过去 |
 | `前缀 S` | 选择或添加 Rex 主机 |
 | `前缀 [` | 复制模式(vi 键位,`v` 选择,`y` 复制) |
-| `前缀 g` / `v` / `V` / `a` | hunk diff / nvim / fzf 找文件 / Pi 弹窗 |
-| `Alt-u` / `Alt-i`(或 `前缀 u` / `前缀 i`) | Agent 选择器 / 启动 agent |
+| `前缀 g` / `v` / `V` / `i` | hunk diff / nvim / fzf 找文件 / Pi 弹窗 |
+| `Alt-a` / `Alt-Shift-a`(或 `前缀 a` / `前缀 A`) | Agent 选择器 / 启动 agent |
 | `Ctrl-Alt-d` | 退出客户端,或关闭弹窗 |
 
 放大窗格时,状态栏的会话名后面会出现 `Z`。
@@ -116,11 +116,11 @@ rex-tui -S build
 
 ### Agent 会话
 
-`Alt-i` 启动的 agent 跟随当前窗格所在的 repo:每个 repo 有一个 `agent-<repo 名>` 会话,同一个 repo 的 agent 是里面的窗口,
+`Alt-Shift-a` 启动的 agent 跟随当前窗格所在的 repo:每个 repo 有一个 `agent-<repo 名>` 会话,同一个 repo 的 agent 是里面的窗口,
 名字是 `pi-1`、`claude-1` 这样。在 repo 的子目录里启动也一样。不在 git 仓库里时,用当前目录的名字。
 
 - 不同位置的同名 repo 会带上上级目录,例如 `agent-other/web`。git worktree 算单独的 repo。
-- `Alt-u` 列出所有 agent 和它们的 repo,输入 repo 名可以筛选。浮层里用 `Alt-←→` 切换同一个 repo 的 agent。
+- `Alt-a` 列出所有 agent 和它们的 repo,输入 repo 名可以筛选。浮层里用 `Alt-←→` 切换同一个 repo 的 agent。
 - 在浮层里,`前缀 X` 和 `前缀 R` 只关闭或重命名当前 agent。在会话列表里对有多个窗口的 agent 会话按 `Ctrl-x` 会先确认。
 - 旧版本为每个 agent 建了一个会话。rex-tui 启动时会把它们移到所属 repo 的会话里,程序不会中断。
 - 会话里最后一个 agent 退出后,会话自动消失。
@@ -128,13 +128,13 @@ rex-tui -S build
 `hunk`、`nvim`、`fzf`、`bat`、`pi`、`xdg-open`、`wl-copy` 需要自行安装,缺少时只影响对应的键。
 macOS 上打开目录和复制用系统自带的 `open` 和 `pbcopy`。
 
-`前缀 V` 选中文件后按回车,会在同一个浮层里用 nvim 打开。`前缀 a` 在 `~/workspace/alyn` 启动 Pi,
+`前缀 V` 选中文件后按回车,会在同一个浮层里用 nvim 打开。`前缀 i` 在 `~/workspace/alyn` 启动 Pi,
 目录不存在时用当前窗格的目录。用环境变量 `REX_TUI_PI_DIR` 可以换成别的目录(连接其他机器时是那边的目录)。
 
 ## 与 tmux 配置的不同
 
 - `前缀 q` 重新加载的是 Rex 的配置。rex-tui 的键位写在 `src/keys.rs`,改完需要重新编译。
-- Agent 选择器和启动 agent 的免前缀键是 `Alt-u` 和 `Alt-i`,不是 tmux 配置里的 `Ctrl-Alt-u` 和 `Ctrl-Alt-y`。启动 agent 的前缀键也从 `y` 改成了 `i`。
+- Agent 的键统一到 `a`:`前缀 a` / `Alt-a` 打开选择器,`前缀 A` / `Alt-Shift-a` 启动 agent,不是 tmux 配置里的 `u`、`y` 和 `Ctrl-Alt-u`、`Ctrl-Alt-y`。Pi 弹窗因此从 `前缀 a` 改到 `前缀 i`。
 - `前缀 V` 选中文件后会打开它,tmux 配置里只是关闭浮层。
 - 状态栏多了放大窗格和隐藏窗口的提示。快捷键列表按用途分组,相同作用的键合并成一行。
 - Agent 选择器用主题颜色的圆点表示状态,不用 emoji;列表的选中行是灰底,这样能看清状态的颜色。

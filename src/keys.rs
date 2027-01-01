@@ -259,12 +259,12 @@ pub const BINDINGS: &[Binding] = &[
     prefix("g", HunkDiff, "Show hunk diff"),
     prefix("v", Nvim, "Open nvim in current directory"),
     prefix("V", FindFiles, "Fuzzy-find files with preview"),
-    prefix("a", PiPopup, "Open Pi (Alyn) popup"),
+    prefix("i", PiPopup, "Open Pi (Alyn) popup"),
     // tmux-argos
-    prefix("u", AgentPicker, "Open agent picker"),
-    prefix("i", AgentLauncher, "Launch an agent"),
-    root("M-u", AgentPicker, "Open agent picker"),
-    root("M-i", AgentLauncher, "Launch an agent"),
+    prefix("a", AgentPicker, "Open agent picker"),
+    prefix("A", AgentLauncher, "Launch an agent"),
+    root("M-a", AgentPicker, "Open agent picker"),
+    root("M-A", AgentLauncher, "Launch an agent"),
 ];
 
 impl Action {
@@ -645,7 +645,7 @@ mod tests {
     fn hints_cover_every_action_after_the_prefix() {
         let hints = hints(false, false);
         let keys: Vec<&str> = hints.iter().map(|hint| hint.key).collect();
-        assert_eq!(keys[..6], ["0…9", "a", "c", "C", "d", "e"]);
+        assert_eq!(keys[..6], ["0…9", "a", "A", "c", "C", "d"]);
         let named = ["C-Space", "PageUp", "Space", "Tab"];
         assert_eq!(keys[keys.len() - 4..], named);
         let mut actions = Vec::new();
@@ -697,6 +697,22 @@ mod tests {
                 full: false
             })
         );
+    }
+
+    #[test]
+    fn agent_keys_are_all_on_a() {
+        let (none, alt, shift) = (KeyModifiers::NONE, KeyModifiers::ALT, KeyModifiers::SHIFT);
+        for (held, after_prefix) in [(none, true), (alt, false)] {
+            let press =
+                |character, more| lookup(key(KeyCode::Char(character), held | more), after_prefix);
+            assert_eq!(press('a', none), Some(AgentPicker));
+            // Older keyboard protocols, then Kitty's.
+            assert_eq!(press('A', none), Some(AgentLauncher));
+            assert_eq!(press('a', shift), Some(AgentLauncher));
+            assert_eq!(press('u', none), None);
+        }
+        assert_eq!(lookup(key(KeyCode::Char('i'), none), true), Some(PiPopup));
+        assert_eq!(lookup(key(KeyCode::Char('i'), alt), false), None);
     }
 
     #[test]
