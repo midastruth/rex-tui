@@ -490,7 +490,7 @@ def start_sshd(t: Harness) -> tuple[subprocess.Popen, int]:
         f"IdentityFile {t.home}/user_key\nIdentitiesOnly yes\n"
         "StrictHostKeyChecking no\nUserKnownHostsFile /dev/null\nLogLevel ERROR\n")
     (t.home / "bin/ssh").write_text(
-        f'#!/bin/sh\nexec {shutil.which("ssh")} -F {t.home}/ssh_config "$@"\n')
+        f'#!/bin/sh\n[ ! -e {t.home}/slow ] || sleep 1\nexec {shutil.which("ssh")} -F {t.home}/ssh_config "$@"\n')
     (t.home / "bin/ssh").chmod(0o755)
     return sshd, port
 
@@ -556,12 +556,33 @@ def remote_scenario(t: Harness, port: int) -> None:
     t.keys("far", "Enter")
     t.status("and its session still can be reached", r"^ far:0\.1 ")
 
+    # Connecting takes longer than reading the hosts here, so the new name comes first.
+    (t.home / "slow").touch()
+    t.run("rex", "hosts", "edit", "gone", "--label", "lost")
+    t.prefix("C-Space")
+    t.expect("a host gets its new name while it is being reached", r"lost: connecting")
+    t.expect("and what comes of it still shows", r"lost: .*refused")
+    (t.home / "slow").unlink()
+    t.close("the list closes")
+
     t.keys("C-M-d")
     t.expect("C-M-d detaches", r"detached \(from session far\)")
     assert not list(t.runtime.glob("rex-tui-*")), "a tunnel was left behind"
     t.end()
     t.start("-S build")
     t.status("a saved name connects", r"^ far:0\.1 ")
+    t.keys("clear; echo only-$((1+1))-far", "Enter")
+    t.expect("its screen has its own text", r"^only-2-far")
+    t.prefix("C-Space")
+    deadline = time.monotonic() + 1.5
+    moved = False
+    while time.monotonic() < deadline:
+        screen = "\n".join(t.screen())
+        if re.search(r"▌ (?!far)\S", screen):
+            moved = True
+            assert not re.search(r"│ *only-2-far", screen), f"the preview is of another session\n{screen}"
+    assert moved, "the selection did not move"
+    print("ok    the preview changes together with the selection")
 
 
 def main() -> None:

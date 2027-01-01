@@ -112,8 +112,10 @@ impl Elsewhere {
         }
     }
 
+    /// The peer for a server, also when its host got another name meanwhile.
     pub fn peer(&mut self, server: &Server) -> Option<&mut Peer> {
-        self.peers.iter_mut().find(|peer| &peer.server == server)
+        let mut peers = self.peers.iter_mut();
+        peers.find(|peer| peer.server.shares_address(server))
     }
 
     /// The peers to list. Two addresses can lead to one server.
@@ -316,6 +318,23 @@ mod tests {
         assert_eq!(names(&elsewhere), ["build", "nas"]);
         elsewhere.arrived(&typed);
         assert_eq!(names(&elsewhere), ["this machine", "nas"]);
+    }
+
+    #[test]
+    fn a_host_with_a_new_name_keeps_its_peer() {
+        let old = server("ssh://a@build", "ssh://a@build");
+        let mut elsewhere = Elsewhere {
+            hosts: vec![old.clone()],
+            ..Elsewhere::default()
+        };
+        elsewhere.update_peers(&Server::this_machine());
+        elsewhere.peer(&old).unwrap().busy = true;
+        elsewhere.hosts = vec![server("build", "ssh://a@build")];
+        elsewhere.update_peers(&Server::this_machine());
+        // The answer under way comes with the old name.
+        let peer = elsewhere.peer(&old).unwrap();
+        peer.looked(Err(anyhow::anyhow!("refused")));
+        assert_eq!((peer.server.name.as_str(), peer.busy), ("build", false));
     }
 
     #[test]

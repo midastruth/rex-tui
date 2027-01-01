@@ -746,6 +746,7 @@ impl App {
                     peer.looked(*result);
                 }
                 self.refresh_picker();
+                self.request_missing_preview();
             }
             Message::ServerReady(opened) => self.switch = Some(opened),
             Message::ServerFailed(reason) => {
@@ -779,10 +780,7 @@ impl App {
                     self.session_views.insert(view.session_id.clone(), view);
                 }
                 self.refresh_picker();
-                let waiting = matches!(&self.overlay, Some(Overlay::Picker(picker)) if picker.preview.is_none());
-                if waiting {
-                    self.request_preview();
-                }
+                self.request_missing_preview();
             }
             Message::Snapshot {
                 block_id,
@@ -2544,7 +2542,10 @@ impl App {
             PickerKind::AllSessions => self.missing_servers(),
             _ => Vec::new(),
         };
+        let mut previews_another = false;
         if let Some(Overlay::Picker(picker)) = &mut self.overlay {
+            let block_of = |picker: &Picker| picker.current().and_then(|row| row.block_id.clone());
+            let before = block_of(picker);
             picker.set_rows(rows);
             picker.notes = notes;
             if picker.kind == PickerKind::AllSessions && picker.untouched {
@@ -2553,7 +2554,11 @@ impl App {
                 picker.selected = usize::from(picker.rows.len() > 1);
                 picker.untouched = picker.selected == 0;
             }
+            previews_another = block_of(picker) != before;
             self.dirty = true;
+        }
+        if previews_another {
+            self.request_preview();
         }
     }
 
@@ -2887,6 +2892,12 @@ impl App {
         match self.server.is_remote() {
             true => format!("{}@{}", self.link.user, self.link.host),
             false => self.link.user.clone(),
+        }
+    }
+
+    fn request_missing_preview(&mut self) {
+        if matches!(&self.overlay, Some(Overlay::Picker(picker)) if picker.preview.is_none()) {
+            self.request_preview();
         }
     }
 
