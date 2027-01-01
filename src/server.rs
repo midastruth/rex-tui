@@ -22,6 +22,10 @@ const SSH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Startup files can print to the output too, so the answer starts here.
 const ANSWER: &str = "rex-tui-answer";
 
+/// Where Rex for Mac keeps its `rex`. Only Rex's own terminals have it on the
+/// PATH.
+const MAC_APP: &str = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Endpoint {
     /// This machine's own server, found and started with `rex`.
@@ -39,7 +43,7 @@ impl Endpoint {
     pub fn parse(address: &str) -> Option<Result<Self>> {
         let (scheme, rest) = address.split_once("://")?;
         Some(match scheme {
-            "unix" if rest.starts_with('/') => Ok(Self::Socket(PathBuf::from(rest))),
+            "unix" if rest.starts_with('/') => Ok(Self::Socket(PathBuf::from(decoded(rest)))),
             "ssh" => {
                 let (login, socket) = match rest.find('/') {
                     Some(slash) => rest.split_at(slash),
@@ -51,7 +55,7 @@ impl Endpoint {
                 } else {
                     Ok(Self::Ssh {
                         destination: format!("ssh://{login}"),
-                        socket: (socket.len() > 1).then(|| socket.to_string()),
+                        socket: (socket.len() > 1).then(|| decoded(socket)),
                     })
                 }
             }
@@ -123,9 +127,26 @@ impl Server {
     }
 }
 
+/// The `rex` on the PATH, or else the one in Rex for Mac.
+fn rex() -> Command {
+    let on_path = || {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&path).any(|directory| directory.join("rex").is_file())
+    };
+    if cfg!(target_os = "macos") && !on_path() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        for program in [format!("{MAC_APP}/rex"), format!("{home}{MAC_APP}/rex")] {
+            if Path::new(&program).is_file() {
+                return Command::new(program);
+            }
+        }
+    }
+    Command::new("rex")
+}
+
 /// The hosts saved with `rex hosts add`, shared with every Rex client.
 pub async fn saved_hosts() -> Result<Vec<Server>> {
-    let reply = Command::new("rex")
+    let reply = rex()
         .args(["hosts", "list", "--json"])
         .stdin(Stdio::null())
         .output()
@@ -155,7 +176,7 @@ fn parse_hosts(reply: &Value) -> Vec<Server> {
 }
 
 pub async fn save_host(name: &str, address: &str) -> Result<()> {
-    let reply = Command::new("rex")
+    let reply = rex()
         .args(["hosts", "add", "--", name, address])
         .stdin(Stdio::null())
         .output()
@@ -213,13 +234,10 @@ impl Link {
     }
 
     fn local(socket: PathBuf) -> Self {
-        let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
-            .or_else(|_| std::fs::read_to_string("/etc/hostname"))
-            .unwrap_or_default();
         Self {
             socket,
             user: std::env::var("USER").unwrap_or_else(|_| "rex".to_string()),
-            host: short_host(&host),
+            host: short_host(&host_name()),
             home: std::env::var("HOME").unwrap_or_default(),
             _tunnel: None,
         }
@@ -283,8 +301,10 @@ fn remote_command(ask_rex: bool, start: bool) -> String {
     if ask_rex {
         let status = "rex server status --json";
         // A command over ssh often gets a short PATH, on macOS above all, so add
-        // the places where Rex's installer and Homebrew put it.
-        script += r#"PATH="$PATH:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin"; "#;
+        // the places where Rex's installer, Homebrew and Rex for Mac put it.
+        script += &format!(
+            r#"PATH="$PATH:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:{MAC_APP}"; "#
+        );
         script += r#"command -v rex >/dev/null || { echo "rex is not installed there, or not on the PATH" >&2; exit 1; }; "#;
         script += &if start {
             format!(
@@ -412,7 +432,7 @@ async fn find_socket(start: bool) -> Result<PathBuf> {
     if !start {
         bail!("the Rex server is not running");
     }
-    let started = Command::new("rex")
+    let started = rex()
         .args(["server", "start"])
         .env_remove("REX_SERVER")
         .output()
@@ -429,7 +449,7 @@ async fn find_socket(start: bool) -> Result<PathBuf> {
 }
 
 async fn server_endpoint() -> Result<Option<PathBuf>> {
-    let status = Command::new("rex")
+    let status = rex()
         .args(["server", "status", "--json"])
         .env_remove("REX_SERVER")
         .output()
@@ -442,7 +462,39 @@ async fn server_endpoint() -> Result<Option<PathBuf>> {
 fn unix_path(endpoint: &str) -> Option<PathBuf> {
     endpoint
         .strip_prefix("unix://")
-        .map(|path| Path::new(path).to_path_buf())
+        .map(|path| PathBuf::from(decoded(path)))
+}
+
+/// Undo the `%20` and such in an address. On a Mac, Rex keeps its socket in
+/// `Application Support`.
+fn decoded(path: &str) -> String {
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut rest = path.as_bytes();
+    while let [first, after @ ..] = rest {
+        let digit = |index: usize| char::from(*after.get(index)?).to_digit(16);
+        let code = (*first == b'%').then(|| digit(0).zip(digit(1))).flatten();
+        if let Some((high, low)) = code {
+            bytes.push((high * 16 + low) as u8);
+            rest = &after[2..];
+        } else {
+            bytes.push(*first);
+            rest = after;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// This machine's name, as `uname -n` prints it.
+fn host_name() -> String {
+    let mut name = [0; 256];
+    // SAFETY: the buffer is valid for the length given, less one byte that
+    // stays zero, because a name that is cut off may not end with one.
+    let failed = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) } != 0;
+    let end = name.iter().position(|byte| *byte == 0).unwrap_or(0);
+    if failed {
+        return String::new();
+    }
+    String::from_utf8_lossy(&name[..end]).into_owned()
 }
 
 fn short_host(name: &str) -> String {
@@ -534,9 +586,35 @@ mod tests {
         std::fs::remove_dir_all(&home).unwrap();
         let output = String::from_utf8(run.stdout).unwrap();
         let path = output.lines().last().unwrap();
-        for directory in ["/.local/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
+        for directory in [
+            "/.local/bin",
+            "/usr/local/bin",
+            "/opt/homebrew/bin",
+            MAC_APP,
+        ] {
             assert!(path.contains(directory), "{output}");
         }
+    }
+
+    #[test]
+    fn decodes_the_address_of_a_socket() {
+        let socket = "/Users/a/Library/Application Support/rex/server.sock";
+        let address = "unix:///Users/a/Library/Application%20Support/rex/server.sock";
+        assert_eq!(unix_path(address), Some(PathBuf::from(socket)));
+        assert_eq!(
+            Endpoint::parse(address).unwrap().unwrap(),
+            Endpoint::Socket(PathBuf::from(socket))
+        );
+        assert_eq!(decoded("/%E4%BD%A0/100%/%zz/%2"), "/你/100%/%zz/%2");
+    }
+
+    #[test]
+    fn knows_the_name_of_this_machine() {
+        let uname = std::process::Command::new("uname")
+            .arg("-n")
+            .output()
+            .unwrap();
+        assert_eq!(host_name(), String::from_utf8(uname.stdout).unwrap().trim());
     }
 
     #[test]

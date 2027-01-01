@@ -807,7 +807,6 @@ pub fn supported() -> bool {
 }
 
 fn ask_terminal() -> io::Result<bool> {
-    use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
 
     let mut terminal = std::fs::File::options()
@@ -821,14 +820,7 @@ fn ask_terminal() -> io::Result<bool> {
     let mut answer = Vec::new();
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let mut waiting = libc::pollfd {
-            fd: terminal.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `waiting` is one valid entry for the whole call.
-        let ready = unsafe { libc::poll(&mut waiting, 1, left.as_millis() as i32) };
-        if ready <= 0 {
+        if !readable(&terminal, left)? {
             return Ok(false);
         }
         let mut bytes = [0; 256];
@@ -843,6 +835,32 @@ fn ask_terminal() -> io::Result<bool> {
             return Ok(text.contains("\x1b_Gi=1;OK"));
         }
     }
+}
+
+/// Wait for input with `select`, because `poll` on macOS refuses `/dev/tty`.
+fn readable(terminal: &std::fs::File, patience: std::time::Duration) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    let fd = terminal.as_raw_fd();
+    if fd as usize >= libc::FD_SETSIZE {
+        return Ok(false);
+    }
+    let mut timeout = libc::timeval {
+        tv_sec: patience.as_secs() as _,
+        tv_usec: patience.subsec_micros() as _,
+    };
+    // SAFETY: an fd_set may be all zeros, `fd` fits in it, and both values are
+    // valid for the whole call.
+    let ready = unsafe {
+        let mut waiting: libc::fd_set = std::mem::zeroed();
+        libc::FD_SET(fd, &mut waiting);
+        let none = std::ptr::null_mut();
+        libc::select(fd + 1, &mut waiting, none, none, &mut timeout)
+    };
+    if ready < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(ready > 0)
 }
 
 /// The marks that stand for a number in a placeholder, from Kitty's

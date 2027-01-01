@@ -55,6 +55,12 @@ const PI_DIRECTORY: &str = "workspace/alyn";
 /// Rex shows nothing at all when a directory does not exist, so Pi goes there
 /// itself, and otherwise stays in the directory of the current pane.
 const PI_COMMAND: &str = r#"cd -- "$0" 2>/dev/null; exec pi"#;
+/// What opens a directory in the file manager.
+const OPENER: &str = if cfg!(target_os = "macos") {
+    "open"
+} else {
+    "xdg-open"
+};
 const FIND_FILES: &str =
     r#"file=$(fzf --preview 'bat --style=numbers --color=always -- {}') && exec nvim -- "$file""#;
 
@@ -1474,16 +1480,25 @@ impl App {
         }
     }
 
-    /// Copy like tmux with `set-clipboard on` and `copy-command wl-copy`.
+    /// Copy like tmux with `set-clipboard on` and `copy-command wl-copy`, or
+    /// `pbcopy` on a Mac.
     fn copy(&mut self, text: String) {
         write_terminal(&osc52(&text));
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            let child = std::process::Command::new("wl-copy")
+        let command = if cfg!(target_os = "macos") {
+            let mut command = std::process::Command::new("pbcopy");
+            // It reads the text in the encoding of the locale.
+            command.env("LC_ALL", "en_US.UTF-8");
+            Some(command)
+        } else {
+            std::env::var_os("WAYLAND_DISPLAY").map(|_| std::process::Command::new("wl-copy"))
+        };
+        if let Some(mut command) = command {
+            let child = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn();
-            // Without wl-copy, the escape sequence above still did the job.
+            // Without the command, the escape sequence above still did the job.
             if let Ok(mut child) = child {
                 let text = text.clone();
                 std::thread::spawn(move || {
@@ -2230,13 +2245,13 @@ impl App {
                 }
                 self.background(|connection| async move {
                     let directory = working_directory(&connection, &session_id, &focused).await;
-                    std::process::Command::new("xdg-open")
+                    std::process::Command::new(OPENER)
                         .arg(directory.unwrap_or_else(|| ".".to_string()))
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .spawn()
-                        .map_err(|error| anyhow!("xdg-open: {error}"))?;
+                        .map_err(|error| anyhow!("{OPENER}: {error}"))?;
                     Ok(None)
                 });
             }

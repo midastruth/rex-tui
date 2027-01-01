@@ -10,12 +10,27 @@ rex-tui 像 `tmux attach` 一样接上去,界面和快捷键照搬
 
 ## 安装
 
-需要 Rex(在 1.0.1 上测试)和一款 Nerd Font。支持 Linux 的 x86_64 和 aarch64。
+需要 Rex(在 1.0.1 上测试)和一款 Nerd Font。支持 Linux 和 macOS 的 x86_64 和 aarch64。
+
+**Linux:**
 
 ```sh
 curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh   # 安装 Rex
 curl -fsSL https://github.com/midastruth/rex-tui/releases/latest/download/install.sh | sh
 ```
+
+**macOS**(Rex 需要 macOS 15 以上):先安装并打开 [Rex for Mac](https://www.superlogical.com/rex/download),它自带 Rex server,再运行:
+
+```sh
+curl -fsSL https://github.com/midastruth/rex-tui/releases/latest/download/install.sh | sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile   # 提示不在 PATH 里时才需要
+```
+
+`rex` 不在 `PATH` 里也没关系,rex-tui 会用 `/Applications/Rex.app` 或 `~/Applications/Rex.app` 里自带的那个。
+还要改两个设置,不然快捷键会失灵:
+
+- `Ctrl-Space` 常被系统用来切换输入法:在“系统设置 → 键盘 → 键盘快捷键 → 输入法”里关掉或改键。
+- `Option` 要当 `Alt` 用:Kitty 在 `kitty.conf` 里加 `macos_option_as_alt yes`。
 
 rex-tui 装到 `~/.local/bin`,再运行一次就是升级,删除 `~/.local/bin/rex-tui` 就是卸载。
 在 `sh` 前面加 `REX_TUI_VERSION=0.1.0` 可以指定版本,加 `REX_TUI_BIN_DIR=目录` 可以换位置。
@@ -111,6 +126,7 @@ rex-tui -S build
 - 会话里最后一个 agent 退出后,会话自动消失。
 
 `hunk`、`nvim`、`fzf`、`bat`、`pi`、`xdg-open`、`wl-copy` 需要自行安装,缺少时只影响对应的键。
+macOS 上打开目录和复制用系统自带的 `open` 和 `pbcopy`。
 
 `前缀 V` 选中文件后按回车,会在同一个浮层里用 nvim 打开。`前缀 a` 在 `~/workspace/alyn` 启动 Pi,
 目录不存在时用当前窗格的目录。用环境变量 `REX_TUI_PI_DIR` 可以换成别的目录(连接其他机器时是那边的目录)。
@@ -139,7 +155,7 @@ rex-tui -S build
 
 ```sh
 cargo test
-cargo build && python3 tests/e2e.py   # 需要 rex 和 tmux(有 sshd 时也测远程),使用独立的 HOME 和 XDG_RUNTIME_DIR,不碰现有会话
+cargo build && python3 tests/e2e.py   # 只在 Linux 上跑,需要 rex 和 tmux(有 sshd 时也测远程),使用独立的 HOME 和 XDG_RUNTIME_DIR,不碰现有会话
 ```
 
 发布新版本:在 PR 里改 `Cargo.toml` 的版本号(并运行 `cargo build` 更新 `Cargo.lock`),合并到 `main` 后,

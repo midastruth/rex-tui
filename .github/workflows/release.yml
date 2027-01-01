@@ -1,6 +1,6 @@
-# Builds the Linux binaries. A pull request only builds and tests them. A push
-# to main publishes them, with a new tag, if the version in Cargo.toml has no
-# release yet.
+# Builds the Linux and macOS binaries. A pull request only builds and tests
+# them. A push to main publishes them, with a new tag, if the version in
+# Cargo.toml has no release yet.
 name: release
 
 on:
@@ -64,18 +64,44 @@ jobs:
             cargo +stable build --release --locked --target "$machine-unknown-linux-musl"
             tar -czf "dist/rex-tui-linux-$machine.tar.gz" -C "target/$machine-unknown-linux-musl/release" rex-tui
           done
-          cp install.sh dist/
           cd dist
           sha256sum -- *.tar.gz > SHA256SUMS
       - run: sh tests/install.sh dist
       - uses: actions/upload-artifact@v7
         with:
-          name: dist
-          path: dist
+          name: linux
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    needs: version
+    if: github.event_name == 'pull_request' || needs.version.outputs.publish == 'true'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target x86_64-apple-darwin,aarch64-apple-darwin
+      - run: cargo +stable test --locked
+      - name: Build
+        run: |
+          mkdir dist
+          for machine in x86_64 aarch64; do
+            cargo +stable build --release --locked --target "$machine-apple-darwin"
+            tar -czf "dist/rex-tui-macos-$machine.tar.gz" -C "target/$machine-apple-darwin/release" rex-tui
+          done
+          cd dist
+          shasum -a 256 -- *.tar.gz > SHA256SUMS
+      - run: sh tests/install.sh dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: dist/*.tar.gz
           if-no-files-found: error
 
   publish:
-    needs: [version, build]
+    needs: [version, build, build-macos]
     if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -86,12 +112,17 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.version.outputs.tag }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: dist
           path: dist
+          merge-multiple: true
       - name: Publish
         run: |
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
+          cp install.sh dist/
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
