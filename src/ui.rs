@@ -906,7 +906,7 @@ fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Dra
     } else if matches.is_empty() {
         let text = match picker.kind {
             _ if !picker.rows.is_empty() => "No matches",
-            PickerKind::Agents => "No agents running. M-i launches one.",
+            PickerKind::Agents => "No agents running. M-A launches one.",
             _ => "",
         };
         put(buffer, row(3), 3, text, popup_style());
