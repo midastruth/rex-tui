@@ -296,6 +296,12 @@ impl Pane {
 
     // ── Copy mode ───────────────────────────────────────────────────────────
 
+    /// Whether the program turned on the Kitty keyboard protocol.
+    pub fn tells_keys_apart(&self) -> bool {
+        let modes = TermMode::KITTY_KEYBOARD_PROTOCOL;
+        self.term.mode().intersects(modes)
+    }
+
     pub fn in_copy_mode(&self) -> bool {
         self.term.mode().contains(TermMode::VI)
     }
@@ -544,6 +550,7 @@ impl Pane {
 fn new_term(columns: usize, rows: usize) -> Term<VoidListener> {
     let config = Config {
         scrolling_history: HISTORY_LINES,
+        kitty_keyboard: true,
         ..Config::default()
     };
     Term::new(config, &TermSize::new(columns, rows), VoidListener)

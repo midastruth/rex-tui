@@ -404,6 +404,31 @@ pub fn normalize(event: KeyEvent) -> (KeyCode, KeyModifiers) {
     }
 }
 
+/// Some keys with Ctrl are the same key as another in older keyboard protocols.
+/// Where no one asked to tell them apart, they have to stay the same: for the
+/// keys here, and for a program in a pane, to which Rex would send nothing.
+pub fn merge(event: KeyEvent) -> KeyEvent {
+    let (code, mut modifiers) = normalize(event);
+    let code = match code {
+        KeyCode::Char('[') => KeyCode::Esc,
+        KeyCode::Char('i') => KeyCode::Tab,
+        KeyCode::Char('m') => KeyCode::Enter,
+        KeyCode::Char('-' | '_') => KeyCode::Char('/'),
+        _ => return event,
+    };
+    if !modifiers.contains(KeyModifiers::CONTROL) {
+        return event;
+    }
+    if code != KeyCode::Char('/') {
+        modifiers.remove(KeyModifiers::CONTROL);
+    }
+    KeyEvent {
+        code,
+        modifiers,
+        ..event
+    }
+}
+
 /// Parse tmux key notation such as `C-M-S-Left`.
 fn parse(notation: &str) -> (KeyCode, KeyModifiers) {
     let mut modifiers = KeyModifiers::NONE;
@@ -672,6 +697,31 @@ mod tests {
                 full: false
             })
         );
+    }
+
+    #[test]
+    fn keys_that_used_to_be_the_same_are_merged() {
+        let (none, alt, control, shift) = (
+            KeyModifiers::NONE,
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL,
+            KeyModifiers::SHIFT,
+        );
+        for (from, held, to, left) in [
+            ('[', control, KeyCode::Esc, none),
+            ('i', control, KeyCode::Tab, none),
+            ('m', control, KeyCode::Enter, none),
+            ('m', control | alt, KeyCode::Enter, alt),
+            ('-', control, KeyCode::Char('/'), control),
+            ('-', control | shift, KeyCode::Char('/'), control),
+            // These are keys of their own.
+            ('[', none, KeyCode::Char('['), none),
+            ('i', alt, KeyCode::Char('i'), alt),
+            ('i', control | shift, KeyCode::Char('i'), control | shift),
+            ('a', control, KeyCode::Char('a'), control),
+        ] {
+            assert_eq!(merge(key(KeyCode::Char(from), held)), key(to, left));
+        }
     }
 
     #[test]

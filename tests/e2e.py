@@ -30,6 +30,11 @@ while read -r line; do
   esac
 done
 """
+# Prints the bytes of each key. Its argument turns keyboard modes on.
+KEYS = """#!/bin/bash
+stty raw -echo; printf "$1keys:"
+while true; do dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d '\\n'; done
+"""
 FZF = "#!/bin/sh\necho 'a file.txt'\n"
 NVIM = """#!/bin/sh
 echo "nvim in $(basename "$PWD"): $2"; read -r line
@@ -170,6 +175,25 @@ def scenario(t: Harness) -> None:
     t.keys("新建测试会话一二三四五六七八九十甲乙丙丁")
     t.expect("wide text that is cut ends with an ellipsis", r"New session \"新建\S*… ?│")
     t.close("escape closes the list")
+    # Terminals with the Kitty keyboard protocol report C-[ and the like as keys of their own.
+    t.prefix("s")
+    t.expect("the session list opens", r"┌ Sessions ")
+    t.mouse("91;5u")
+    t.expect("C-[ closes it like Escape", r"\A(?![\s\S]*┌ \w)")
+    t.prefix("r")
+    t.status("a prompt opens", r"^\(rename-window\)")
+    t.mouse("91;5u")
+    t.status("C-[ closes that too", r"^ work:")
+    t.prefix("C")
+    t.status("a session for keys opens", r"^ (?!work)\S+:0\.1 ")
+    t.keys("clear; keys", "Enter")
+    t.expect("a program reads keys", r"^keys:")
+    for key in ("91;5u", "105;5u", "109;5u", "45;5u", "97;5u"):
+        t.mouse(key)
+        time.sleep(0.1)
+    t.expect("C-[ C-i C-m C-- C-a reach it as in any terminal", r"^keys: 1b 09 0d 1f 01")
+    t.prefix("x")
+    t.status("back to the first session", r"^ work:0\.")
     # tmux does not show images, but the text around one must be in place.
     t.keys("clear; printf 'a\\033_Ga=T,f=24,s=1,v=1,c=3,r=2,q=2;AAAA\\033\\\\b\\n'", "Enter")
     t.expect("an image moves the text after it", r"^a +│.*\n    b +│")
@@ -598,7 +622,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="rex-tui-") as directory:
         home = Path(directory)
         (home / "bin").mkdir()
-        for name, script in {"pi": AGENT, "fzf": FZF, "nvim": NVIM}.items():
+        for name, script in {"pi": AGENT, "fzf": FZF, "keys": KEYS, "nvim": NVIM}.items():
             (home / "bin" / name).write_text(script)
             (home / "bin" / name).chmod(0o755)
         # A login shell's startup files can reset PATH.

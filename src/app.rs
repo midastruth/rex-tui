@@ -1376,6 +1376,7 @@ impl App {
         if self.message.take().is_some() {
             self.dirty = true;
         }
+        let merged = keys::merge(event);
         if let Some(confirm) = self.confirm.take() {
             self.dirty = true;
             if matches!(event.code, KeyCode::Char('y' | 'Y')) {
@@ -1384,15 +1385,15 @@ impl App {
             return;
         }
         if self.prompt.is_some() {
-            self.prompt_key(event);
+            self.prompt_key(merged);
             return;
         }
         if self.overlay.is_some() {
-            self.overlay_key(event);
+            self.overlay_key(merged);
             return;
         }
         if self.end_prefix() {
-            if let Some(action) = keys::lookup(event, true) {
+            if let Some(action) = keys::lookup(merged, true) {
                 self.perform(action);
             }
             return;
@@ -1409,11 +1410,14 @@ impl App {
         let Some((_, block_id)) = self.focused() else {
             return;
         };
-        if self.panes.get(&block_id).is_some_and(Pane::in_copy_mode) {
-            self.copy_mode_key(&block_id, event);
-            return;
+        let pane = self.panes.get(&block_id);
+        if pane.is_some_and(Pane::in_copy_mode) {
+            self.copy_mode_key(&block_id, merged);
+        } else if pane.is_some_and(Pane::tells_keys_apart) {
+            self.send_key(event);
+        } else {
+            self.send_key(merged);
         }
-        self.send_key(event);
     }
 
     /// Stop waiting for the key after the prefix. Returns whether it was awaited.
