@@ -495,12 +495,12 @@ def scenario(t: Harness) -> None:
 def start_sshd(t: Harness) -> tuple[subprocess.Popen, int]:
     """Serve ssh on localhost, with a second home that has its own Rex server."""
     remote = t.home / "remote"
-    (remote / "run").mkdir(parents=True, mode=0o700)
+    (remote / "run time").mkdir(parents=True, mode=0o700)
     for key in ("host_key", "user_key"):
         t.run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(t.home / key))
     path = f"{t.home}/bin:{os.environ['PATH']}"
     public = (t.home / "user_key.pub").read_text()
-    environment = {"HOME": remote, "PATH": path, "XDG_RUNTIME_DIR": remote / "run"}
+    environment = {"HOME": remote, "PATH": path, "XDG_RUNTIME_DIR": remote / "run time"}
     options = ",".join(f'environment="{name}={value}"' for name, value in environment.items())
     (t.home / "authorized").write_text(f"{options} {public}")
     with socket.socket() as probe:
@@ -569,7 +569,7 @@ def remote_scenario(t: Harness, port: int) -> None:
     t.expect("the server that was left is listed too", r"work \(attached\) +this machine [\s\S]*▌ far +build ")
     t.expect("with a preview of its session", r"│ build: ~[\s\S]*back-42")
     t.close("escape closes the list")
-    far = {**t.env, "HOME": str(t.home / "remote"), "XDG_RUNTIME_DIR": str(t.home / "remote/run")}
+    far = {**t.env, "HOME": str(t.home / "remote"), "XDG_RUNTIME_DIR": str(t.home / "remote/run time")}
     subprocess.run(["rex", "new", "spare"], env=far, check=True, capture_output=True)
     t.prefix("Space")
     t.expect("the list opens again", r"spare +build ")
@@ -640,7 +640,7 @@ def main() -> None:
             if sshd:
                 sshd.kill()
                 remote = home / "remote"
-                far = {**t.env, "HOME": str(remote), "XDG_RUNTIME_DIR": str(remote / "run")}
+                far = {**t.env, "HOME": str(remote), "XDG_RUNTIME_DIR": str(remote / "run time")}
                 subprocess.run(["rex", "server", "stop"], env=far, capture_output=True)
             subprocess.run([*t.tmux, "kill-server"], env=t.env, capture_output=True)
             subprocess.run(["rex", "server", "stop"], env=t.env, capture_output=True)

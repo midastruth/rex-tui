@@ -25,10 +25,23 @@ download() {
     fi || fail "can't download $1"
 }
 
+# Check the files that the list $1 names.
+check_sums() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -c "$1"
+    else
+        shasum -a 256 -c "$1"
+    fi
+}
+
 # Everything runs from here, so a download that is cut off does nothing.
 main() {
     system=$(uname -s)
-    [ "$system" = Linux ] || fail "there are only Linux binaries, not $system; build from source instead"
+    case $system in
+        Linux) system=linux ;;
+        Darwin) system=macos ;;
+        *) fail "there is no binary for $system; build from source instead" ;;
+    esac
     machine=$(uname -m)
     case $machine in
         x86_64 | amd64) machine=x86_64 ;;
@@ -42,7 +55,7 @@ main() {
         url=$releases/latest/download
     fi
     directory=${REX_TUI_BIN_DIR:-$HOME/.local/bin}
-    archive=rex-tui-linux-$machine.tar.gz
+    archive=rex-tui-$system-$machine.tar.gz
 
     scratch=$(mktemp -d)
     trap 'rm -rf "$scratch"' EXIT
@@ -53,7 +66,7 @@ main() {
     download "$url/SHA256SUMS" "$scratch/SHA256SUMS"
     grep " $archive\$" "$scratch/SHA256SUMS" >"$scratch/expected" ||
         fail "SHA256SUMS does not list $archive"
-    (cd "$scratch" && sha256sum -c expected >/dev/null 2>&1) ||
+    (cd "$scratch" && check_sums expected >/dev/null 2>&1) ||
         fail "the checksum of $archive does not match"
     tar -xzf "$scratch/$archive" -C "$scratch" rex-tui
 
@@ -68,7 +81,13 @@ main() {
         *":$directory:"*) ;;
         *) echo "Add $directory to your PATH to run it as rex-tui." ;;
     esac
-    if ! command -v rex >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/rex" ]; then
+    if command -v rex >/dev/null 2>&1 || [ -x "$HOME/.local/bin/rex" ] ||
+        [ -d /Applications/Rex.app ] || [ -d "$HOME/Applications/Rex.app" ]; then
+        :
+    elif [ "$system" = macos ]; then
+        echo "Rex is not installed yet. Get Rex for Mac from:"
+        echo "  https://www.superlogical.com/rex/download"
+    else
         echo "Rex is not installed yet. Install it with:"
         echo "  curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh"
     fi
