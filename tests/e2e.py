@@ -312,6 +312,12 @@ def scenario(t: Harness) -> None:
     t.prefix("z")
     t.status("a quick key works too", r"^ work:1\.1 (?!Z)")
 
+    t.keys("clear; cat -v", "Enter")
+    t.expect("a program waits for keys", r"\A(?!.*cat)")
+    t.prefix("C-Space", "Enter")
+    t.expect("the prefix twice sends it to the program", r"^\^@")
+    t.keys("C-c")
+
     t.prefix("?")
     t.expect("prefix ? lists the keys by subject", r"^ +│ Panes +│")
     t.keys("/", "zoom", "Enter")
@@ -529,19 +535,19 @@ def remote_scenario(t: Harness, port: int) -> None:
 
     # This machine again, with a server that can't be reached among the hosts.
     t.run("rex", "hosts", "add", "gone", "ssh://127.0.0.1:1")
-    t.prefix("C-Space")
-    t.expect("the prefix twice lists the sessions of every server, and says which are missing",
+    t.prefix("Space")
+    t.expect("the prefix and space list the sessions of every server, and say which are missing",
              r"┌ All sessions [\s\S]*far \(attached\) +build [\s\S]*▌ work +this machine [\s\S]*gone: .*refused")
     t.status("it leaves the status line in view", r"^ far:0\.1 ")
     t.keys("Enter")
     t.status("enter at once goes to the session before, on its server", r"^ work:0\.1 .* tester ")
-    t.prefix("C-Space")
+    t.prefix("Space")
     t.expect("the server that was left is listed too", r"work \(attached\) +this machine [\s\S]*▌ far +build ")
     t.expect("with a preview of its session", r"│ build: ~[\s\S]*back-42")
     t.close("escape closes the list")
     far = {**t.env, "HOME": str(t.home / "remote"), "XDG_RUNTIME_DIR": str(t.home / "remote/run")}
     subprocess.run(["rex", "new", "spare"], env=far, check=True, capture_output=True)
-    t.prefix("C-Space")
+    t.prefix("Space")
     t.expect("the list opens again", r"spare +build ")
     t.keys("build spare")
     t.expect("a server's name filters too", r"1/\d[\s\S]*▌ spare +build ")
@@ -551,7 +557,7 @@ def remote_scenario(t: Harness, port: int) -> None:
     t.expect("and then does it", r"0/\d[\s\S]*No matches")
     t.close("the list closes")
     t.run("pkill", "-f", f"ssh .*-N .*{re.escape(address)}")
-    t.prefix("C-Space")
+    t.prefix("Space")
     t.expect("after a broken tunnel the list opens", r"┌ All sessions ")
     t.keys("far", "Enter")
     t.status("and its session still can be reached", r"^ far:0\.1 ")
@@ -559,7 +565,7 @@ def remote_scenario(t: Harness, port: int) -> None:
     # Connecting takes longer than reading the hosts here, so the new name comes first.
     (t.home / "slow").touch()
     t.run("rex", "hosts", "edit", "gone", "--label", "lost")
-    t.prefix("C-Space")
+    t.prefix("Space")
     t.expect("a host gets its new name while it is being reached", r"lost: connecting")
     t.expect("and what comes of it still shows", r"lost: .*refused")
     (t.home / "slow").unlink()
@@ -573,7 +579,7 @@ def remote_scenario(t: Harness, port: int) -> None:
     t.status("a saved name connects", r"^ far:0\.1 ")
     t.keys("clear; echo only-$((1+1))-far", "Enter")
     t.expect("its screen has its own text", r"^only-2-far")
-    t.prefix("C-Space")
+    t.prefix("Space")
     deadline = time.monotonic() + 1.5
     moved = False
     while time.monotonic() < deadline:
