@@ -5,7 +5,7 @@ use alacritty_terminal::term::Term;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::agents::State;
-use crate::keys::{self, Action};
+use crate::keys::{self, Action, Direction};
 use crate::server::Server;
 
 pub struct Prompt {
@@ -22,6 +22,9 @@ pub enum PromptPurpose {
     },
     RenameSession {
         session_id: String,
+    },
+    RenameAgent {
+        block_id: String,
     },
     Search {
         forward: bool,
@@ -151,9 +154,32 @@ pub struct LaunchMenu {
     pub selected: usize,
 }
 
+/// What can be done with one agent. Each row has a letter.
+pub struct AgentMenu {
+    pub block_id: String,
+    pub title: String,
+    pub rows: Vec<(String, char, AgentAction)>,
+    pub selected: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AgentAction {
+    /// Put it on this side of the current pane.
+    Pull(Direction),
+    /// Give it a window in the current session.
+    OwnWindow,
+    /// Choose another session or window for it.
+    Elsewhere,
+    SendHome,
+    Rename,
+    Kill,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum PickerKind {
     Agents,
+    /// Where an agent can go: the windows, and a new one in each session.
+    Destinations,
     Sessions,
     /// Those of every server.
     AllSessions,
@@ -174,6 +200,7 @@ pub struct PickerRow {
     pub window_id: Option<String>,
     /// The terminal to preview and focus.
     pub block_id: Option<String>,
+    /// Killing it closes its pane. Another agent only gets Ctrl-C.
     pub killable: bool,
     /// Bulk kill leaves working and blocked agents alone.
     pub protected: bool,
@@ -198,6 +225,8 @@ pub struct Picker {
     pub untouched: bool,
     /// Shown below the rows.
     pub notes: Vec<String>,
+    /// The agent that goes to the chosen destination.
+    pub moving: Option<String>,
 }
 
 impl Picker {
@@ -211,6 +240,7 @@ impl Picker {
             preview: None,
             untouched: true,
             notes: Vec::new(),
+            moving: None,
         }
     }
 
@@ -312,6 +342,7 @@ impl Help {
 pub enum Overlay {
     LaunchMenu(LaunchMenu),
     SessionMenu(SessionMenu),
+    AgentMenu(AgentMenu),
     Picker(Box<Picker>),
     Help(Help),
 }

@@ -6,6 +6,7 @@ mod graphics;
 mod keys;
 mod layout;
 mod margins;
+mod moves;
 mod outer;
 mod overlay;
 mod pane;

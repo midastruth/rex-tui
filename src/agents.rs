@@ -2,7 +2,7 @@
 //! Rex servers track OSC 7501 program status themselves, so no daemon is needed.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -12,6 +12,14 @@ pub const LAUNCHABLE: &[&str] = &["pi", "codex", "claude"];
 pub const SESSION_PREFIX: &str = "agent-";
 /// A preview of this version put the agents of all repositories in this session.
 pub const OLD_SHARED_SESSION: &str = "agents";
+/// The session of the Pi popup, and the name of the agent in it.
+pub const PI_SESSION: &str = "agent-pi-alyn";
+pub const PI_NAME: &str = "pi-alyn";
+/// How long a block's label can be.
+const TAG_LENGTH: usize = 128;
+/// An agent that moves to another session closes in the old one. What it did is
+/// kept this long for when it shows up again.
+const MOVE_TIME: Duration = Duration::from_secs(60);
 const WORKING_FRAMES: &[&str] = &["🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -61,6 +69,9 @@ pub struct Agent {
     pub state: State,
     pub changed: Instant,
     pub cwd: String,
+    /// Whether the terminal is only for the agent, and not for a shell that runs
+    /// it.
+    pub owns_terminal: bool,
 }
 
 #[derive(Default)]
@@ -68,6 +79,8 @@ pub struct Agents {
     pub by_block: HashMap<String, Agent>,
     /// Blocks that still report work as done after the person has seen it.
     seen: HashSet<String>,
+    /// Agents whose blocks closed just now, and whether they had been seen.
+    closed: HashMap<String, (Instant, Agent, bool)>,
 }
 
 impl Agents {
@@ -89,10 +102,7 @@ impl Agents {
             .iter()
             .find_map(|record| known_tool(record["effective_app"].as_str()));
         let foreground = &process["foreground"];
-        let running = ["script", "argv0", "name"]
-            .iter()
-            .find_map(|field| known_tool(foreground[field].as_str()));
-        let Some(tool) = reported.or(running) else {
+        let Some(tool) = reported.or(runs_tool(foreground)) else {
             self.remove(block_id);
             return;
         };
@@ -106,6 +116,14 @@ impl Agents {
             Some("done") => State::Done,
             Some(_) => State::Idle,
         };
+        if let Some((_, agent, seen)) = self.closed.remove(block_id)
+            && !self.by_block.contains_key(block_id)
+        {
+            self.by_block.insert(block_id.to_string(), agent);
+            if seen {
+                self.seen.insert(block_id.to_string());
+            }
+        }
         let previous = self.by_block.get(block_id);
         let was = previous.map_or(State::Unknown, |agent| agent.state);
         if reported != State::Done {
@@ -127,6 +145,7 @@ impl Agents {
             state,
             changed,
             cwd: foreground["cwd"].as_str().unwrap_or_default().to_string(),
+            owns_terminal: runs_tool(&process["child"]).is_some(),
         };
         self.by_block.insert(block_id.to_string(), agent);
     }
@@ -143,6 +162,17 @@ impl Agents {
         agent.changed = Instant::now();
         self.seen.insert(block_id.to_string());
         true
+    }
+
+    /// A block closed: it ended, or it moved to another session.
+    pub fn close(&mut self, block_id: &str) {
+        let now = Instant::now();
+        self.closed
+            .retain(|_, (since, ..)| now.duration_since(*since) < MOVE_TIME);
+        let seen = self.seen.remove(block_id);
+        if let Some(agent) = self.by_block.remove(block_id) {
+            self.closed.insert(block_id.to_string(), (now, agent, seen));
+        }
     }
 
     pub fn remove(&mut self, block_id: &str) {
@@ -197,6 +227,13 @@ impl Agents {
     }
 }
 
+/// The tool that a process is, as a program or as a script.
+fn runs_tool(process: &Value) -> Option<&'static str> {
+    ["script", "argv0", "name"]
+        .iter()
+        .find_map(|field| known_tool(process[field].as_str()))
+}
+
 fn known_tool(name: Option<&str>) -> Option<&'static str> {
     let name = name?.rsplit('/').next()?.to_lowercase();
     let name = name.split(['.', '-', ' ']).next()?;
@@ -232,6 +269,47 @@ pub fn repository_labels(root: &str) -> Vec<String> {
         .rev()
         .map(|start| format!("{SESSION_PREFIX}{}", parts[start..].join("/")))
         .collect()
+}
+
+/// The label of an agent's block, such as `pi-1 @ ~/src/web`. It says which
+/// repository the agent belongs to, wherever it is shown. Rex keeps it, so every
+/// client can read it.
+pub fn tag(name: &str, root: &str, home: &str) -> String {
+    let name = name.replace(" @ ", " ");
+    let name: String = name.chars().take(TAG_LENGTH / 2).collect();
+    let tag = format!("{name} @ {}", short_path(root, home));
+    if tag.chars().count() <= TAG_LENGTH {
+        return tag;
+    }
+    // Too long to be found again: then the agent's directory has to tell.
+    let room = TAG_LENGTH - name.chars().count() - 4;
+    let skipped = root.chars().count() - room;
+    format!(
+        "{name} @ …{}",
+        root.chars().skip(skipped).collect::<String>()
+    )
+}
+
+/// The name and the repository in an agent's label.
+pub fn read_tag(label: &str, home: &str) -> Option<(String, Option<String>)> {
+    let (name, path) = label.split_once(" @ ")?;
+    let root = match path.chars().next()? {
+        '/' => Some(path.to_string()),
+        '~' => Some(format!("{home}{}", &path[1..])),
+        '…' => None,
+        _ => return None,
+    };
+    Some((name.to_string(), root))
+}
+
+/// A path with `~` for the home directory.
+pub fn short_path(path: &str, home: &str) -> String {
+    match path.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+            format!("~{rest}")
+        }
+        _ => path.to_string(),
+    }
 }
 
 /// The name for a new agent: the lowest number no other has.
@@ -297,6 +375,46 @@ mod tests {
         // After a lost connection too.
         agents.clear();
         assert_eq!(report(&mut agents, "done", false), State::Idle);
+    }
+
+    #[test]
+    fn an_agent_that_moves_keeps_its_state() {
+        let mut agents = Agents::default();
+        report(&mut agents, "working", false);
+        report(&mut agents, "idle", false);
+        let changed = agents.by_block["b"].changed;
+        agents.close("b");
+        assert!(agents.by_block.is_empty());
+        assert_eq!(report(&mut agents, "idle", false), State::Done);
+        assert_eq!(agents.by_block["b"].changed, changed);
+        // Also that its work was seen.
+        report(&mut agents, "done", true);
+        agents.close("b");
+        assert_eq!(report(&mut agents, "done", false), State::Idle);
+        // A new agent in the same terminal starts afresh.
+        report(&mut agents, "working", false);
+        agents.remove("b");
+        assert_eq!(report(&mut agents, "idle", false), State::Idle);
+    }
+
+    #[test]
+    fn a_tag_says_where_an_agent_belongs() {
+        for (root, tag_of_it) in [
+            ("/home/me/src/web", "pi-1 @ ~/src/web"),
+            ("/home/me", "pi-1 @ ~"),
+            ("/home/mel/web", "pi-1 @ /home/mel/web"),
+            ("/srv/a @ b", "pi-1 @ /srv/a @ b"),
+        ] {
+            assert_eq!(tag("pi-1", root, "/home/me"), tag_of_it);
+            let read = read_tag(tag_of_it, "/home/me");
+            assert_eq!(read, Some(("pi-1".into(), Some(root.into()))));
+        }
+        for label in ["shell", "me @ work", "pi @ "] {
+            assert_eq!(read_tag(label, "/home/me"), None, "{label}");
+        }
+        let long = tag("审查", &format!("/srv/{}", "目录/".repeat(60)), "/home/me");
+        assert_eq!(long.chars().count(), TAG_LENGTH);
+        assert_eq!(read_tag(&long, "/home/me"), Some(("审查".into(), None)));
     }
 
     #[test]
