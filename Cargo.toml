@@ -1,6 +1,6 @@
 [package]
 name = "rex-tui"
-version = "0.1.9"
+version = "0.1.10"
 description = "A tmux-style terminal client for Rex"
 edition = "2024"
 rust-version = "1.88"
