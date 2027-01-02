@@ -224,8 +224,8 @@ def scenario(t: Harness) -> None:
     t.keys("y")
     t.expect("y kills the other panes", r"^[^│]*$", line=3)
 
-    t.prefix("V")
-    t.expect("prefix V opens the chosen file", r"│nvim in project: a file\.txt")
+    t.prefix("F")
+    t.expect("prefix F opens the chosen file", r"│nvim in project: a file\.txt")
     t.keys("Enter")
     t.expect("and closes with the editor", r"\A(?!.*nvim in)[\s\S]*\Z")
 

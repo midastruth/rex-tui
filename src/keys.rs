@@ -325,7 +325,7 @@ pub const BINDINGS: &[Binding] = &[
     prefix("o", FileManager, "Open current directory in file manager"),
     prefix("g", HunkDiff, "Show hunk diff"),
     prefix("v", Nvim, "Open nvim in current directory"),
-    prefix("V", FindFiles, "Fuzzy-find files with preview"),
+    prefix("F", FindFiles, "Fuzzy-find files with preview"),
     prefix("i", PiPopup, "Open Pi (Alyn) popup"),
     // tmux-argos
     prefix("a", AgentPicker, "Open agent picker"),
@@ -794,6 +794,19 @@ mod tests {
         let enter = key(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(lookup(enter, true), Some(SplitBestFit));
         assert_eq!(lookup(enter, false), None);
+    }
+
+    #[test]
+    fn files_are_found_with_shift_f() {
+        let shift = KeyModifiers::SHIFT;
+        // Older keyboard protocols, then Kitty's.
+        for event in [
+            key(KeyCode::Char('F'), KeyModifiers::NONE),
+            key(KeyCode::Char('f'), shift),
+        ] {
+            assert_eq!(lookup(event, true), Some(FindFiles));
+        }
+        assert_eq!(lookup(key(KeyCode::Char('v'), shift), true), None);
     }
 
     #[test]
