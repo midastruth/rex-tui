@@ -393,9 +393,7 @@ impl App {
     }
 
     fn holds_agents(&self, session_id: &str) -> bool {
-        let mut agents = self.agents.by_block.values();
-        agents::is_managed(self.label_of(session_id))
-            || agents.any(|agent| agent.session_id == session_id)
+        agents::is_managed(self.label_of(session_id)) || self.agents.any_in(session_id)
     }
 
     fn refresh_views_of(&self, sessions: Vec<String>) {
@@ -847,6 +845,7 @@ impl App {
             }
             Message::SessionViews(views) => {
                 for view in views {
+                    self.place_agents(&view);
                     self.session_views.insert(view.session_id.clone(), view);
                 }
                 self.refresh_picker();
@@ -1100,6 +1099,10 @@ impl App {
         if session.revision < view.session.revision {
             return;
         }
+        self.place_agents(&session);
+        let Some(view) = self.view_mut(&session_id) else {
+            return;
+        };
         if session.windows.is_empty() {
             // A tmux session ends with its last window; a Rex session stays, so
             // end it here.
@@ -1142,12 +1145,18 @@ impl App {
         self.arrange();
     }
 
+    fn place_agents(&mut self, session: &SessionView) {
+        let before = self.agents.summary(0);
+        self.agents.place(&session.session_id, |block_id| {
+            session.blocks().any(|block| block.block_id == block_id)
+        });
+        self.dirty |= before != self.agents.summary(0);
+    }
+
     fn session_gone(&mut self, session_id: &str) {
         self.sessions.retain(|(id, _)| id != session_id);
         self.session_views.remove(session_id);
-        self.agents
-            .by_block
-            .retain(|_, agent| agent.session_id != session_id);
+        self.agents.leave_session(session_id);
         self.refresh_picker();
         self.dirty = true;
         let Some(index) = self
