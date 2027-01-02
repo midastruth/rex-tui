@@ -91,7 +91,7 @@ rex-tui -S build
 | `前缀 空格` | 列出所有主机的会话,选中就切过去 |
 | `前缀 S` | 选择或添加 Rex 主机 |
 | `前缀 [` | 复制模式(vi 键位,`v` 选择,`y` 复制) |
-| `前缀 g` / `v` / `V` / `i` | hunk diff / nvim / fzf 找文件 / Pi 弹窗 |
+| `前缀 g` / `v` / `F` / `i` | hunk diff / nvim / fzf 找文件 / Pi 弹窗 |
 | `Alt-a` / `Alt-Shift-a`(或 `前缀 a` / `前缀 A`) | Agent 选择器 / 启动 agent |
 | `Ctrl-Alt-a`(或 `前缀 Ctrl-a`) | 在工作环境和上一个 agent 之间来回切换 |
 | `前缀 m` / `前缀 b` | 移动、重命名或关闭当前 agent / 把它送回原会话 |
@@ -175,14 +175,14 @@ agent 属于哪个 repo 由启动时的目录决定,显示在哪里由你决定�
 `hunk`、`nvim`、`fzf`、`bat`、`pi`、`xdg-open`、`wl-copy` 需要自行安装,缺少时只影响对应的键。
 macOS 上打开目录和复制用系统自带的 `open` 和 `pbcopy`。
 
-`前缀 V` 选中文件后按回车,会在同一个浮层里用 nvim 打开。`前缀 i` 在 `~/workspace/alyn` 启动 Pi,
+`前缀 F` 选中文件后按回车,会在同一个浮层里用 nvim 打开。`前缀 i` 在 `~/workspace/alyn` 启动 Pi,
 目录不存在时用当前窗格的目录。用环境变量 `REX_TUI_PI_DIR` 可以换成别的目录(连接其他机器时是那边的目录)。
 
 ## 与 tmux 配置的不同
 
 - `前缀 q` 重新加载的是 Rex 的配置。rex-tui 的键位写在 `src/keys.rs`,改完需要重新编译。
 - Agent 的键统一到 `a`:`前缀 a` / `Alt-a` 打开选择器,`前缀 A` / `Alt-Shift-a` 启动 agent,不是 tmux 配置里的 `u`、`y` 和 `Ctrl-Alt-u`、`Ctrl-Alt-y`。Pi 弹窗因此从 `前缀 a` 改到 `前缀 i`。
-- `前缀 V` 选中文件后会打开它,tmux 配置里只是关闭浮层。
+- 找文件是 `前缀 F`,不是 tmux 配置里的 `前缀 V`。选中文件后会打开它,tmux 配置里只是关闭浮层。
 - 状态栏多了放大窗格和隐藏窗口的提示。快捷键列表按用途分组,相同作用的键合并成一行。
 - Agent 选择器用主题颜色的圆点表示状态,不用 emoji;列表的选中行是灰底,这样能看清状态的颜色。
 - 同一个 repo 的 agent 共用一个会话,tmux-argos 是每个 agent 一个会话。
