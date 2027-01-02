@@ -19,7 +19,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::agents::{self, LAUNCHABLE, State};
 use crate::app::{App, Hit, ViewState};
 use crate::graphics::{Graphics, PLACEHOLDER, Part, PlaceholderReader};
-use crate::keys::{self, Action, BINDINGS, COPY_MODE_HELP, PREFIX};
+use crate::keys::{self, Action, BINDINGS, COPY_MODE_HELP, Mode, PREFIX};
 use crate::layout::{PlacedLayer, centered, inner};
 use crate::outer::underline;
 use crate::overlay::{AgentMenu, Help, Overlay, Picker, PickerKind, SESSION_MENU, SessionMenu};
@@ -95,7 +95,11 @@ pub fn draw(app: &App, buffer: &mut Buffer) -> Drawn {
         Some(Overlay::Picker(picker)) => draw_picker(picker, app.area, buffer, &mut drawn),
         Some(Overlay::Help(help)) => draw_help(help, app.area, buffer, &mut drawn),
         None if app.shows_hints => draw_hints(app, buffer, &mut drawn),
-        None => {}
+        None => {
+            if let Some(mode) = app.mode {
+                draw_mode(mode, app.area, buffer, &mut drawn);
+            }
+        }
     }
     draw_message_line(app, buffer, &mut drawn);
     drawn
@@ -796,14 +800,57 @@ fn draw_hints(app: &App, buffer: &mut Buffer, drawn: &mut Drawn) {
         ..frame
     };
     put(buffer, footer, 1, PREFIX, popup_style().fg(GREEN));
-    let mut column = footer
-        .width
-        .saturating_sub("esc close  ? all keys".len() as u16)
-        / 2;
-    for (key, what) in [("esc", "close"), ("?", "all keys")] {
-        column = put(buffer, footer, column, key, popup_style().fg(ACCENT));
-        column = put(buffer, footer, column + 1, what, muted) + 2;
+    let keys = [("esc", "close"), ("?", "all keys")];
+    let column = footer.width.saturating_sub(short_hints_width(&keys)) / 2;
+    put_short_hints(buffer, footer, column, &keys);
+}
+
+/// Keys and what they do on one line, each with two spaces after it.
+fn put_short_hints(buffer: &mut Buffer, line: Rect, mut column: u16, hints: &[(&str, &str)]) {
+    let muted = popup_style().add_modifier(Modifier::DIM);
+    for (key, what) in hints {
+        column = put(buffer, line, column, key, popup_style().fg(ACCENT));
+        column = put(buffer, line, column + 1, what, muted) + 2;
     }
+}
+
+fn short_hints_width(hints: &[(&str, &str)]) -> u16 {
+    let width = |(key, what): &(&str, &str)| (key.width() + 1 + what.width() + 2) as u16;
+    hints.iter().map(width).sum::<u16>().saturating_sub(2)
+}
+
+/// The mode that is on and its keys, on the line above the status line. It says
+/// how to leave first, as a narrow terminal has no room for every key.
+fn draw_mode(mode: Mode, area: Rect, buffer: &mut Buffer, drawn: &mut Drawn) {
+    let line = Rect {
+        y: area.bottom().saturating_sub(2),
+        height: 1,
+        ..area
+    }
+    .intersection(area);
+    if line.is_empty() {
+        return;
+    }
+    // Typing doesn't reach the pane now.
+    drawn.cursor = None;
+    fill(buffer, line, popup_style());
+    let name = format!(" {} ", mode.name());
+    let end = put(
+        buffer,
+        line,
+        0,
+        &name,
+        highlight().add_modifier(Modifier::BOLD),
+    ) + 2;
+    let general = [("esc", "leave"), ("?", "all keys")];
+    put_short_hints(buffer, line, end, &general);
+    let start = end + short_hints_width(&general) + 2;
+    let room = line.width.saturating_sub(start);
+    let keys = mode.keys();
+    let fits = |count: &usize| short_hints_width(&keys[..*count]) <= room;
+    let count = (0..=keys.len()).rev().find(fits).unwrap_or(0);
+    put_short_hints(buffer, line, start, &keys[..count]);
+    drawn.hits.push((line, Hit::Mode));
 }
 
 /// Where telescope.nvim's `ivy` theme, which cosmos-nvim uses, puts its lists.
@@ -1117,6 +1164,12 @@ fn help_entries() -> Vec<HelpEntry> {
         keys: keys.to_string(),
         note: note.to_string(),
         section: "In copy mode",
+    }));
+    let layout_mode = Mode::Layout.keys().iter().chain(&[("Escape", "leave")]);
+    lines.extend(layout_mode.map(|(keys, note)| HelpEntry {
+        keys: keys.to_string(),
+        note: note[..1].to_uppercase() + &note[1..],
+        section: "In layout mode",
     }));
     lines
 }
@@ -1450,6 +1503,7 @@ mod tests {
             "  {:<HELP_KEYS_WIDTH$}Split pane horizontally",
             "M-S-Enter, C-Space | %"
         )));
-        assert_eq!(help_found(&["zoom".to_string()]).len(), 2);
+        // A heading and a line, for the prefix and for layout mode, and a blank line.
+        assert_eq!(help_found(&["zoom".to_string()]).len(), 5);
     }
 }

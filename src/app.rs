@@ -21,7 +21,7 @@ use crate::agents::{
     self, Agent, Agents, LAUNCHABLE, PI_NAME, PI_SESSION, SESSION_PREFIX, State, short_path,
 };
 use crate::elsewhere::{self, Elsewhere, Peer, Survey};
-use crate::keys::{self, Action, Direction};
+use crate::keys::{self, Action, Direction, Mode};
 use crate::layout::{Border, PlacedLayer, SessionView, Window, centered, inner};
 use crate::moves::{
     self, Away, Failure, Landed, Mover, Place, Target, place_of, sort_agents, start_agent,
@@ -178,6 +178,7 @@ pub enum Hit {
     AgentLauncher,
     AgentPicker,
     Detach,
+    Mode,
     Row(usize),
 }
 
@@ -248,6 +249,8 @@ pub struct App {
     /// When to show the keys that can follow the prefix.
     hints_due: Option<Instant>,
     pub shows_hints: bool,
+    /// The mode that is on.
+    pub mode: Option<Mode>,
     drag: Option<Drag>,
     copied: String,
     outer_focused: bool,
@@ -310,6 +313,7 @@ impl App {
             prefix_pressed: false,
             hints_due: None,
             shows_hints: false,
+            mode: None,
             drag: None,
             copied: String::new(),
             outer_focused: true,
@@ -1541,6 +1545,14 @@ impl App {
             self.perform(action);
             return;
         }
+        if let Some(mode) = self.mode {
+            if merged.code == KeyCode::Esc {
+                self.end_mode();
+            } else if let Some(action) = mode.lookup(merged) {
+                self.perform(action);
+            }
+            return;
+        }
         let Some((_, block_id)) = self.focused() else {
             return;
         };
@@ -1558,6 +1570,12 @@ impl App {
             self.dirty = true;
         }
         std::mem::take(&mut self.prefix_pressed)
+    }
+
+    fn end_mode(&mut self) {
+        if self.mode.take().is_some() {
+            self.dirty = true;
+        }
     }
 
     /// Type a key. The server picks the focused block itself, in order with the
@@ -1896,6 +1914,13 @@ impl App {
             }
             return;
         }
+        if self.drag.is_none() && matches!(self.hit_at(position), Some(Hit::Mode)) {
+            // This line covers a pane too.
+            if matches!(event.kind, MouseEventKind::Down(_)) {
+                self.end_mode();
+            }
+            return;
+        }
         match event.kind {
             MouseEventKind::Down(button) => self.mouse_down(event, button, position),
             MouseEventKind::Drag(_) => self.mouse_drag(event),
@@ -2169,6 +2194,9 @@ impl App {
     // ── Actions ─────────────────────────────────────────────────────────────
 
     fn perform(&mut self, action: Action) {
+        if self.mode.is_some_and(|mode| !mode.has(action)) {
+            self.end_mode();
+        }
         let Some(view) = self.top() else { return };
         let session_id = view.session.session_id.clone();
         let label = view.session.label.clone();
@@ -2213,6 +2241,10 @@ impl App {
                     ),
                 })))
             }),
+            Action::Toggle(mode) => {
+                self.mode = (self.mode != Some(mode)).then_some(mode);
+                self.dirty = true;
+            }
             Action::Help => {
                 self.overlay = Some(Overlay::Help(Help::new()));
                 self.dirty = true;

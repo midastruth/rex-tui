@@ -75,6 +75,65 @@ pub enum Action {
     /// What can be done with the focused agent.
     AgentMenu,
     SendAgentHome,
+    /// Turn a mode on, or off when it is on.
+    Toggle(Mode),
+}
+
+/// While a mode is on, its actions need no prefix. Their keys are the ones that
+/// follow the prefix, so there is nothing new to learn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mode {
+    Layout,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Layout => "LAYOUT",
+        }
+    }
+
+    /// Whether this action is part of the mode. Any other ends the mode, since
+    /// most open something to type in.
+    pub fn has(self, action: Action) -> bool {
+        match self {
+            _ if action == Action::Help || action == Toggle(self) => true,
+            Mode::Layout => {
+                action.section() == "Panes"
+                    || matches!(
+                        action,
+                        NewWindow
+                            | SelectWindow(_)
+                            | StepWindow(_)
+                            | SwapWindow(_)
+                            | LastWindow
+                            | UndoClose
+                    )
+            }
+        }
+    }
+
+    /// What its keys do, most useful first, as the line at the bottom shows them.
+    pub fn keys(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Mode::Layout => &[
+                ("hjkl", "focus"),
+                ("HJKL", "resize"),
+                ("| -", "split"),
+                ("{ }", "swap"),
+                ("z", "zoom"),
+                ("x", "kill"),
+                ("U", "undo"),
+                ("n p", "window"),
+                ("< >", "move window"),
+                ("c", "new window"),
+            ],
+        }
+    }
+
+    pub fn lookup(self, event: KeyEvent) -> Option<Action> {
+        lookup(event, true).filter(|action| self.has(*action))
+    }
 }
 
 pub const PREFIX: &str = "C-Space";
@@ -279,13 +338,19 @@ pub const BINDINGS: &[Binding] = &[
         SendAgentHome,
         "Send the focused agent back to its session",
     ),
+    // Modes
+    prefix(
+        "M",
+        Toggle(Mode::Layout),
+        "Layout mode: no prefix until Escape",
+    ),
 ];
 
 impl Action {
     /// The heading this action has in the help popup.
     pub fn section(self) -> &'static str {
         match self {
-            SendPrefix | ReloadConfig | Action::Help => "General",
+            SendPrefix | ReloadConfig | Action::Help | Toggle(_) => "General",
             Split { .. }
             | KillPane
             | KillOtherPanes
@@ -375,6 +440,7 @@ pub fn hints(popup: bool, managed: bool) -> Vec<Hint> {
             AgentSwitch => "Last agent, and back",
             Action::AgentMenu => "Move this agent",
             SendAgentHome => "Send agent home",
+            Toggle(Mode::Layout) => "Layout mode",
             _ => binding.note,
         };
         if !hints.iter().any(|hint| hint.note == note) {
@@ -757,6 +823,25 @@ mod tests {
             ('a', control, KeyCode::Char('a'), control),
         ] {
             assert_eq!(merge(key(KeyCode::Char(from), held)), key(to, left));
+        }
+    }
+
+    #[test]
+    fn a_mode_has_the_keys_it_shows_and_none_that_open_something() {
+        let press = |character| {
+            let event = key(KeyCode::Char(character), KeyModifiers::NONE);
+            Mode::Layout.lookup(event)
+        };
+        for (keys, what) in Mode::Layout.keys() {
+            for character in keys.chars().filter(|character| *character != ' ') {
+                assert!(press(character).is_some(), "{character} {what}");
+            }
+        }
+        assert_eq!(press('h'), Some(Focus(Left)));
+        assert_eq!(press('L'), Some(Resize(Right)));
+        assert_eq!(press('M'), Some(Toggle(Mode::Layout)));
+        for character in "adgimrsvARSX[ ".chars() {
+            assert_eq!(press(character), None, "{character}");
         }
     }
 
