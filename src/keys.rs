@@ -33,6 +33,8 @@ pub enum Action {
         horizontal: bool,
         full: bool,
     },
+    /// Across the pane's longer side.
+    SplitBestFit,
     KillPane,
     KillOtherPanes,
     ZoomPane,
@@ -169,6 +171,7 @@ pub const BINDINGS: &[Binding] = &[
         },
         "Split window vertically, full width",
     ),
+    prefix("Enter", SplitBestFit, "Split pane along its longer side"),
     prefix("x", KillPane, "Kill pane"),
     prefix("e", KillOtherPanes, "Kill all other panes"),
     prefix("z", ZoomPane, "Zoom pane"),
@@ -287,6 +290,7 @@ impl Action {
         match self {
             SendPrefix | ReloadConfig | Action::Help => "General",
             Split { .. }
+            | SplitBestFit
             | KillPane
             | KillOtherPanes
             | ZoomPane
@@ -357,6 +361,7 @@ pub fn hints(popup: bool, managed: bool) -> Vec<Hint> {
                     "Split vertically"
                 }
             }
+            SplitBestFit => "Split, best fit",
             ReloadConfig => "Reload Rex config",
             Action::Help => "Search all keys",
             KillOtherPanes => "Kill other panes",
@@ -665,8 +670,8 @@ mod tests {
         let hints = hints(false, false);
         let keys: Vec<&str> = hints.iter().map(|hint| hint.key).collect();
         assert_eq!(keys[..6], ["0…9", "a", "A", "b", "c", "C"]);
-        let named = ["C-Space", "C-a", "PageUp", "Space", "Tab"];
-        assert_eq!(keys[keys.len() - 5..], named);
+        let named = ["C-Space", "C-a", "Enter", "PageUp", "Space", "Tab"];
+        assert_eq!(keys[keys.len() - 6..], named);
         let mut actions = Vec::new();
         for binding in BINDINGS.iter().filter(|binding| binding.needs_prefix) {
             let family = matches!(binding.action, Focus(_) | Resize(_) | SelectWindow(_));
@@ -716,6 +721,13 @@ mod tests {
                 full: false
             })
         );
+    }
+
+    #[test]
+    fn enter_splits_only_after_the_prefix() {
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(lookup(enter, true), Some(SplitBestFit));
+        assert_eq!(lookup(enter, false), None);
     }
 
     #[test]

@@ -122,6 +122,31 @@ impl Window {
         self.layers.iter().find(holds)?.layout.as_ref()
     }
 
+    /// Whether a best-fit split of `block_id` puts the new pane beside it: when
+    /// the pane is at least as wide as it is high, as it looks and not in cells.
+    /// The window fills `area`, and `cell` is a cell's width and height in pixels.
+    pub fn splits_side_by_side(
+        &self,
+        block_id: &str,
+        area: Rect,
+        cell: Option<(u16, u16)>,
+    ) -> bool {
+        // A split ends the zoom, so the pane's own size counts.
+        let window = Window {
+            zoomed_block_id: None,
+            tiled_zoomed_block_id: None,
+            ..self.clone()
+        };
+        let layers = window.place(area);
+        let mut panes = layers.iter().flat_map(|layer| &layer.panes);
+        let Some((_, pane)) = panes.find(|(block, _)| block == block_id) else {
+            return true;
+        };
+        // Terminals that don't say have cells about twice as high as wide.
+        let (width, height) = cell.unwrap_or((1, 2));
+        u32::from(pane.width) * u32::from(width) >= u32::from(pane.height) * u32::from(height)
+    }
+
     /// Panes and borders of every visible layer, from back to front.
     pub fn place(&self, area: Rect) -> Vec<PlacedLayer> {
         let mut placed = Vec::new();
@@ -395,6 +420,25 @@ mod tests {
                 "{width}x{height}"
             );
         }
+    }
+
+    #[test]
+    fn a_best_fit_split_crosses_the_longer_side() {
+        let mut window: Window = serde_json::from_value(json!({
+            "window_id": "w", "layers": [{"kind": "tiled", "bounds": [0, 0, 1, 1], "layout": split(
+                "horizontal", leaf("a"), split("vertical", leaf("b"), leaf("c")))}]}))
+        .unwrap();
+        let area = Rect::new(0, 0, 101, 41);
+        // a is 50 by 41 cells, b is 50 by 20.
+        assert!(!window.splits_side_by_side("a", area, None));
+        assert!(window.splits_side_by_side("b", area, None));
+        // Square cells make a pane wider than it is high.
+        assert!(window.splits_side_by_side("a", area, Some((10, 10))));
+        assert!(!window.splits_side_by_side("b", area, Some((10, 30))));
+        // The size without the zoom counts.
+        window.tiled_zoomed_block_id = Some("a".to_string());
+        window.zoomed_block_id = Some("a".to_string());
+        assert!(!window.splits_side_by_side("a", area, None));
     }
 
     #[test]
