@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive rex-tui in a real terminal (tmux) against a private Rex server.
 
-Usage: cargo build && python3 tests/e2e.py [main | moving | closing]
+Usage: cargo build && python3 tests/e2e.py [main | moving | closing | failing]
 Needs `rex` and `tmux`, and `sshd` for the part about other machines. Your own Rex and tmux servers are not touched.
 """
 
@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -780,7 +781,13 @@ def moving_scenario(t: Harness) -> None:
     t.expect("C-x ends it", r"0/1")
     t.close("the picker closes")
     t.expect("and only it", r"\Anvim in web: file *\n[^│─]*\Z")
-    assert len(agents()) == 1
+    t.prefix("U")
+    t.expect("prefix U brings it back", r"^ready +│nvim in web: file")
+    pick("pi-1")
+    t.expect("with its name", r"pi-1 +web ")
+    t.keys("C-x")
+    t.expect("C-x ends it again", r"0/1")
+    t.close("the picker closes")
 
     # An agent that was started by hand, alone in a session.
     t.run("rex", "new", "solo", "--cwd", str(t.home / "api"), "--", "bash", "-ic", "pi; bash")
@@ -829,7 +836,7 @@ def moving_scenario(t: Harness) -> None:
         }))
     pick("reviewer")
     t.keys("M-Right")
-    t.status("a full window takes no agent, and says so", r"^reviewer stays where it is: .*limit")
+    t.status("a full window takes no agent, and says so", r"^reviewer stays where it was: that window has no room for more panes")
     pick("reviewer")
     t.expect("the agent is still at home", r"reviewer +web +\d+\w ")
     t.close("the picker closes")
@@ -966,14 +973,261 @@ def closing_scenario(t: Harness) -> None:
     t.expect("and still runs", r"│keys:")
 
 
+class Proxy:
+    """Stands between rex-tui and Rex, and makes chosen requests fail."""
+
+    def __init__(self, path: Path, server: str):
+        self.server = server
+        self.plan: list[tuple[str, int]] = []
+        self.drop = False
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(str(path))
+        self.listener.listen()
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def fail(self, *plan: tuple[str, int], drop: bool = False) -> None:
+        """Answer requests with errors, or cut the connection instead. The plan has the methods, one after the
+        other, and how many calls of each to let through first."""
+        assert not self.plan, f"still planned: {self.plan}"
+        self.plan, self.drop = list(plan), drop
+
+    def accept(self) -> None:
+        while True:
+            client, _ = self.listener.accept()
+            threading.Thread(target=self.serve, args=(client,), daemon=True).start()
+
+    def serve(self, client: socket.socket) -> None:
+        server = socket.socket(socket.AF_UNIX)
+        server.connect(self.server)
+        request = client.recv(65536)
+        server.sendall(request)
+        if b"/api/control" not in request.split(b"\r\n")[0]:
+            threading.Thread(target=self.copy, args=(server, client), daemon=True).start()
+            self.copy(client, server)
+            return
+        lock = threading.Lock()
+        reply = b""
+        while b"\r\n\r\n" not in reply:
+            reply += server.recv(1)
+        client.sendall(reply)
+        threading.Thread(target=self.frames, args=(server, client, lock, None), daemon=True).start()
+        self.frames(client, server, threading.Lock(), (client, lock))
+
+    @staticmethod
+    def copy(source: socket.socket, sink: socket.socket) -> None:
+        try:
+            while data := source.recv(65536):
+                sink.sendall(data)
+            sink.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def frames(self, source, sink, lock, answer) -> None:
+        """Pass WebSocket frames on. Those from the client are checked for the chosen request."""
+        stream = source.makefile("rb")
+        try:
+            while head := stream.read(2):
+                length, extra = head[1] & 127, b""
+                if length >= 126:
+                    extra = stream.read(2 if length == 126 else 8)
+                    length = int.from_bytes(extra, "big")
+                mask = stream.read(4) if head[1] & 128 else b""
+                body = stream.read(length)
+                if answer and mask and self.plan:
+                    plain = bytes(byte ^ mask[i % 4] for i, byte in enumerate(body))
+                    if plain.startswith(b"{") and (error := self.judge(json.loads(plain))):
+                        if self.drop:
+                            for end in (source, sink):
+                                end.shutdown(socket.SHUT_RDWR)
+                            return
+                        client, client_lock = answer
+                        with client_lock:
+                            client.sendall(bytes([0x81, 126]) + len(error).to_bytes(2, "big") + error)
+                        continue
+                with lock:
+                    sink.sendall(head + extra + mask + body)
+        except (OSError, ValueError):
+            pass
+        for end in (source, sink):
+            try:
+                end.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def judge(self, request: dict) -> bytes | None:
+        method, skip = self.plan[0]
+        if request.get("method") != method:
+            return None
+        if skip:
+            self.plan[0] = (method, skip - 1)
+            return None
+        self.plan.pop(0)
+        error = {"code": "conflict", "message": "the test says no to block block:1", "status": 409}
+        # Long enough for a length of two bytes.
+        return json.dumps({"type": "response", "id": request["id"], "error": error, "padding": " " * 130}).encode()
+
+
+def failing_scenario(t: Harness) -> None:
+    """Whatever step of a move fails, everything is where it was."""
+    for directory in ("web/.git", "api/.git"):
+        (t.home / directory).mkdir(parents=True)
+    server = re.search(r"unix://(\S+)", t.run("rex", "server", "start")).group(1)
+    proxy = Proxy(t.home / "proxy.sock", server)
+    t.run("rex", "new", "other", "--cwd", str(t.home / "api"))
+    t.run("rex", "new", "work", "--cwd", str(t.home / "web"))
+
+    def call(method: str, *arguments: str) -> dict:
+        return json.loads(t.run("rex", "api", "call", method, *arguments))
+
+    def picture() -> dict:
+        """Everything that a person sees of the sessions, and whether programs wait out of sight."""
+        sessions = {}
+        for session in json.loads(t.run("rex", "ls", "--json"))["sessions"]:
+            here = ("-s", session["session_id"])
+            try:
+                view = json.loads(t.run("rex", "api", "call", *here, "session.view"))
+                blocks = json.loads(t.run("rex", "api", "call", *here, "session.list_blocks"))["blocks"]
+            except RuntimeError:
+                continue  # It ended meanwhile.
+            windows = [{key: window.get(key) for key in (
+                "window_id", "label", "focused_block_id", "zoomed_block_id", "tiled_zoomed_block_id")}
+                | {"layout": window["layers"][0]["layout"]} for window in view.get("windows") or []]
+            sessions[session["label"]] = {
+                "active": view.get("active_window_id"), "windows": windows,
+                "blocks": sorted((block["block_id"], block["label"], block["placement"]) for block in blocks),
+            }
+        return sessions
+
+    def agents() -> list[str]:
+        found = subprocess.run(["pgrep", "-f", f"{t.home}/bin/pi$"], capture_output=True, text=True)
+        return sorted(found.stdout.split())
+
+    def expect_picture(what: str, expected: dict) -> None:
+        deadline = time.monotonic() + 5
+        while (now := picture()) != expected:
+            assert time.monotonic() < deadline, f"{what}:\n{json.dumps(expected, indent=1)}\n{json.dumps(now, indent=1)}"
+            time.sleep(0.1)
+        print(f"ok    {what}")
+
+    def pick(name: str) -> None:
+        t.keys("M-a")
+        t.expect("the picker opens", r"┌ Agent sessions ")
+        t.keys(name)
+        t.expect(f"and finds {name}", rf"> {name} [\s\S]*▌ ● \w+ +{name} ")
+
+    def send_elsewhere() -> None:
+        t.prefix("m")
+        t.expect("the menu opens", r"┌ pi-1 · web ")
+        t.keys("s")
+        t.expect("the other windows are listed", r"┌ Move agent to [\s\S]*other:0 ")
+        t.keys("other:0")
+        t.expect("one is chosen", r"> other:0 [\s\S]*▌ other:0 ")
+        t.keys("Enter")
+
+    t.start(f"-S unix://{t.home}/proxy.sock attach work")
+    t.status("rex-tui runs through the proxy", r"^ work:0\.1 .* web ")
+    t.keys("M-A")
+    t.expect("the launch menu opens", r"┌ Launch agent ┐")
+    t.keys("1")
+    t.expect("an agent opens", r"│ agent-web:0\.1 .* pi-1 ", line=26)
+    t.expect("and runs", r"│ready")
+    t.keys("C-M-d")
+    t.expect("the popup closes", r"^[^│]*$", line=12)
+    running = agents()
+    at_home = picture()
+
+    # From its own session, whose only window it has.
+    for what, method, skip in [
+        ("no place beside the pane", "session.new_split", 0),
+        ("nothing to keep its session open", "session.new_window", 0),
+        ("no way to the other session", "session.transfer_window", 0),
+        ("no way into the window", "session.swap_blocks", 0),
+    ]:
+        pick("pi-1")
+        proxy.fail((method, skip))
+        t.keys("M-Right")
+        t.status(f"{what}: it says so", r"^pi-1 stays where it was: the test says no to block *$")
+        expect_picture("and all is as before", at_home)
+
+    # An error stays while typing goes on.
+    pick("pi-1")
+    proxy.fail(("session.new_split", 0))
+    t.keys("M-Right")
+    t.status("the error shows", r"^pi-1 stays where it was")
+    t.keys("echo typed")
+    t.expect("typing goes on", r"echo typed")
+    t.status("and the error is still there", r"^pi-1 stays where it was")
+    t.keys("C-c")
+
+    # From a window that it shares, zoomed.
+    pick("pi-1")
+    t.keys("M-Right")
+    t.status("it goes beside the shell", r"^ work:0\.2 ")
+    t.prefix("z")
+    t.status("and is zoomed", r"^ work:0\.2 Z ")
+    time.sleep(0.3)
+    shared = picture()
+    for what, method, skip in [
+        ("no place in the other window", "session.new_split", 0),
+        ("no window for the way", "session.new_window", 0),
+        ("no way out of the layout", "session.swap_blocks", 0),
+        ("no way to the other session", "session.transfer_window", 0),
+        ("no way into the other window", "session.swap_blocks", 1),
+    ]:
+        proxy.fail((method, skip))
+        send_elsewhere()
+        t.status(f"{what}: it says so", r"^pi-1 stays where it was: the test says no to block *$")
+        expect_picture("and all is as before, also focus and zoom", shared)
+        time.sleep(0.1)
+    for what, method in [("no session to go back to", "session.create"), ("no way back", "session.transfer_window")]:
+        proxy.fail((method, 0))
+        t.prefix("b")
+        t.status(f"{what}: it says so", r"^pi-1 stays where it was")
+        expect_picture("and all is as before", shared)
+
+    # When the way back fails as well, it says where the agent ended up.
+    proxy.fail(("session.swap_blocks", 1), ("session.transfer_window", 0))
+    send_elsewhere()
+    t.status("the way in and the way back fail", r"^pi-1 is in other:1 now: the test says no")
+    assert agents() == running
+    pick("pi-1")
+    t.keys("M-Right")
+    t.status("it can be fetched", r"^ work:0\.2 ")
+    t.prefix("z")
+    t.status("and is zoomed again", r"^ work:0\.2 Z ")
+    time.sleep(0.3)
+    shared = picture()
+
+    # The connection is lost.
+    for method, skip in [("session.swap_blocks", 0), ("session.transfer_window", 0)]:
+        proxy.fail((method, skip), drop=True)
+        t.prefix("b")
+        t.status(f"the connection is lost at {method}", r"connection lost|^The connection was lost while pi-1 was moving")
+        t.status("then it says where the agent is", r"^The connection was lost while pi-1 was moving\. It is in work:0")
+        now = picture()
+        labels = [label for session in now.values() for _, label, _ in session["blocks"]]
+        assert not any("stand-in" in label for label in labels), json.dumps(now, indent=1)
+        assert list(now) == list(shared), now
+        assert now["work"]["windows"][0]["layout"] == shared["work"]["windows"][0]["layout"], now
+        print("ok    and nothing is left behind")
+        # The message stays for a while, whatever is typed.
+        time.sleep(3)
+        t.keys("Escape")
+        t.status("the message can be cleared", r"^ work:0\.2 ")
+    assert agents() == running
+    print("ok    the agent ran all the time")
+    t.prefix("b")
+    t.status("and can still go home", r"^Moved pi-1 to agent-web")
+
+
 def main() -> None:
     for program in ("rex", "tmux"):
         if not shutil.which(program):
             sys.exit(f"{program} is required")
     chosen = sys.argv[1] if len(sys.argv) > 1 else None
-    if chosen not in (None, "main", "moving", "closing"):
+    if chosen not in (None, "main", "moving", "closing", "failing"):
         sys.exit(__doc__)
-    for name in ("main", "moving", "closing"):
+    for name in ("main", "moving", "closing", "failing"):
         if chosen in (None, name):
             run_scenario(name)
     print("all passed")
@@ -993,6 +1247,9 @@ def run_scenario(chosen: str) -> None:
         try:
             if chosen == "moving":
                 moving_scenario(t)
+                return
+            if chosen == "failing":
+                failing_scenario(t)
                 return
             if chosen == "closing":
                 closing_scenario(t)

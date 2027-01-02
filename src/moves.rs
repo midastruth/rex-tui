@@ -7,6 +7,8 @@
 //! sessions. A stand-in that takes the place of a block makes the rest possible,
 //! and lets a block whose move fails return to that place.
 
+use std::time::Duration;
+
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
@@ -14,7 +16,7 @@ use crate::agents::{self, OLD_SHARED_SESSION, PI_NAME, PI_SESSION};
 use crate::app::{list_sessions, shell_layout};
 use crate::keys::Direction;
 use crate::layout::{Block, SessionView, Window};
-use crate::proto::Connection;
+use crate::proto::{Connection, RexError};
 
 /// An agent to move, as the client knows it.
 pub struct Mover {
@@ -55,17 +57,225 @@ pub struct Landed {
     pub home: Option<String>,
 }
 
+/// Why an agent didn't move, and where it is now.
+pub struct Failure {
+    pub text: String,
+    /// The connection was lost on the way, so nothing could be put right yet.
+    pub interrupted: bool,
+}
+
+/// A move that makes no sense. Its text says all there is to say.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Move an agent. If that fails, its session is as it was before.
 pub async fn move_agent(
     connection: &Connection,
     mover: &Mover,
     target: Target,
     away: &[Away],
     home: &str,
-) -> Result<Landed> {
-    let from = view_of(connection, &mover.session_id).await?;
-    let Some(window) = window_with(&from, &mover.block_id) else {
-        bail!("{} is no longer there", mover.name);
+) -> Result<Landed, Failure> {
+    let plain = |text| Failure {
+        text,
+        interrupted: false,
     };
+    let from = match view_of(connection, &mover.session_id).await {
+        Ok(from) => from,
+        Err(error) => return Err(plain(format!("Can't move {}: {}", mover.name, why(&error)))),
+    };
+    let found = window_with(&from, &mover.block_id).and_then(|window| {
+        let mut blocks = window.blocks();
+        let block = blocks.find(|block| block.block_id == mover.block_id)?;
+        Some((window, block))
+    });
+    let Some((window, block)) = found else {
+        return Err(plain(format!("{} is no longer there", mover.name)));
+    };
+    let error = match relocate(connection, mover, &from, window, target, away, home).await {
+        Ok(landed) => return Ok(landed),
+        Err(error) if error.is::<Refused>() => return Err(plain(error.to_string())),
+        Err(error) => error,
+    };
+    let (name, why) = (&mover.name, why(&error));
+    let found = match find_block(connection, &mover.block_id).await {
+        Ok(found) => found,
+        Err(_) => {
+            return Err(Failure {
+                text: format!("The connection was lost while {name} was moving"),
+                interrupted: true,
+            });
+        }
+    };
+    Err(plain(match found {
+        None => format!("{name} ended while it was moving"),
+        Some((view, index)) if view.windows[index].window_id == window.window_id => {
+            let label = json!({
+                "session_id": from.session_id, "block_id": mover.block_id, "label": block.label,
+            });
+            drop(connection.call("session.set_block_label", label).await);
+            restore_focus(connection, &from, window).await;
+            format!("{name} stays where it was: {why}")
+        }
+        Some((view, index)) => {
+            let window_id = &view.windows[index].window_id;
+            set_window_label(connection, &view.session_id, window_id, name).await;
+            format!("{name} is in {}:{index} now: {why}", view.label)
+        }
+    }))
+}
+
+/// What an error from Rex means for a move.
+fn why(error: &anyhow::Error) -> String {
+    let Some(rex) = error.downcast_ref::<RexError>() else {
+        return error.to_string();
+    };
+    let message = rex.message.as_str();
+    match rex.code.as_str() {
+        "session_not_found" => "the session has ended".to_string(),
+        "not_found" => "the pane or window there is gone".to_string(),
+        "conflict" if message.contains("panes") => "that window has no room for more panes".into(),
+        "conflict" if message.contains("windows") => {
+            "that session has no room for more windows".into()
+        }
+        // IDs say nothing to a person, and hide the rest of the message.
+        _ => {
+            let words = message.split_whitespace();
+            let words = words.filter(|word| !is_id(word));
+            words.collect::<Vec<_>>().join(" ")
+        }
+    }
+}
+
+fn is_id(word: &str) -> bool {
+    let kinds = ["session:", "window:", "block:", "split:", "layer:"];
+    kinds.iter().any(|kind| word.starts_with(kind))
+}
+
+/// The session and window that hold a block.
+async fn find_block(
+    connection: &Connection,
+    block_id: &str,
+) -> Result<Option<(SessionView, usize)>> {
+    for (session_id, _) in list_sessions(connection).await? {
+        // A session can end meanwhile.
+        let Ok(view) = view_of(connection, &session_id).await else {
+            continue;
+        };
+        let holds = |window: &Window| window.blocks().any(|block| block.block_id == block_id);
+        if let Some(index) = view.windows.iter().position(holds) {
+            return Ok(Some((view, index)));
+        }
+    }
+    Ok(None)
+}
+
+/// Focus and zoom follow a block out of its window, but not all of it back.
+async fn restore_focus(connection: &Connection, before: &SessionView, window: &Window) {
+    let session_id = &before.session_id;
+    let Ok(now) = view_of(connection, session_id).await else {
+        return;
+    };
+    let Some(shared) = now.windows.iter().find(|w| w.window_id == window.window_id) else {
+        return;
+    };
+    let mut active = now.active_window_id;
+    if let Some(block_id) = &window.focused_block_id
+        && shared.focused_block_id.as_ref() != Some(block_id)
+    {
+        focus(connection, session_id, block_id).await;
+        active = Some(window.window_id.clone());
+    }
+    for (was, is) in [
+        (&window.tiled_zoomed_block_id, &shared.tiled_zoomed_block_id),
+        (&window.zoomed_block_id, &shared.zoomed_block_id),
+    ] {
+        if let Some(block_id) = was
+            && is != was
+        {
+            let zoom = json!({"session_id": session_id, "block_id": block_id, "zoom": true});
+            drop(connection.call("session.zoom_block", zoom).await);
+            active = Some(window.window_id.clone());
+        }
+    }
+    if let Some(window_id) = &before.active_window_id
+        && active.as_ref() != Some(window_id)
+    {
+        let request = json!({"session_id": session_id, "window_id": window_id});
+        drop(connection.call("session.focus_window", request).await);
+    }
+}
+
+/// Clear away what moves that lost their connection left behind: an agent that
+/// was on its way goes back to its place. `wait` leaves time for the moves of
+/// other clients to end. Returns whether there was anything.
+pub async fn undo_interrupted(connection: &Connection, wait: Duration) -> Result<bool> {
+    let left = stand_ins(connection).await?;
+    if left.is_empty() {
+        return Ok(false);
+    }
+    tokio::time::sleep(wait).await;
+    for (session_id, block_id, agent) in stand_ins(connection).await? {
+        if !left.iter().any(|(_, known, _)| *known == block_id) {
+            continue;
+        }
+        if let Some(agent) = agent {
+            let view = view_of(connection, &session_id).await?;
+            let is_placed = window_with(&view, &block_id).is_some();
+            let waits = window_with(&view, &agent).is_some_and(is_alone);
+            if is_placed && waits {
+                drop(swap(connection, &session_id, &agent, &block_id).await);
+            }
+        }
+        dismiss(connection, &session_id, &block_id).await;
+    }
+    // A session may have been made for an agent that then didn't come.
+    for (session_id, label) in list_sessions(connection).await? {
+        if agents::is_managed(&label) {
+            drop(used_view(connection, &session_id).await);
+        }
+    }
+    Ok(true)
+}
+
+/// The stand-ins of every session: their session, their block, and the agent
+/// whose place they keep.
+async fn stand_ins(connection: &Connection) -> Result<Vec<(String, String, Option<String>)>> {
+    let mut found = Vec::new();
+    for (session_id, _) in list_sessions(connection).await? {
+        let request = json!({"session_id": session_id});
+        let Ok(reply) = connection.call("session.list_blocks", request).await else {
+            continue;
+        };
+        for block in reply["blocks"].as_array().into_iter().flatten() {
+            let label = block["label"].as_str().unwrap_or_default();
+            let Some(agent) = label.strip_prefix(STAND_IN) else {
+                continue;
+            };
+            let agent = agent.strip_prefix(" for ").map(str::to_string);
+            found.push((session_id.clone(), text(&block["block_id"]), agent));
+        }
+    }
+    Ok(found)
+}
+
+async fn relocate(
+    connection: &Connection,
+    mover: &Mover,
+    from: &SessionView,
+    window: &Window,
+    target: Target,
+    away: &[Away],
+    home: &str,
+) -> Result<Landed> {
     // From now on its directory can't tell where it belongs.
     let root = root_of(connection, mover, home).await;
     set_tag(connection, mover, &mover.name, &root, home).await?;
@@ -82,7 +292,7 @@ pub async fn move_agent(
                 request["anchor_block_id"] = anchor.into();
                 connection.call("session.move_block", request).await?;
             } else {
-                join(connection, mover, &from, window, &session_id, &anchor, side).await?;
+                join(connection, mover, from, window, &session_id, &anchor, side).await?;
             }
             focus(connection, &session_id, &mover.block_id).await;
             Ok(Landed {
@@ -91,7 +301,7 @@ pub async fn move_agent(
             })
         }
         Target::Window { session_id } => {
-            let lifted = Lifted::lift(connection, mover, &from, window).await?;
+            let mut lifted = Lifted::lift(connection, mover, from, window).await?;
             if session_id != from.session_id {
                 lifted.transfer(connection, &session_id).await?;
             }
@@ -103,7 +313,7 @@ pub async fn move_agent(
                 home: None,
             })
         }
-        Target::Home => go_home(connection, mover, &from, window, &root, away, home).await,
+        Target::Home => go_home(connection, mover, from, window, &root, away, home).await,
     }
 }
 
@@ -121,19 +331,19 @@ async fn join(
     let mut request = beside(side);
     request["session_id"] = session_id.into();
     request["anchor_id"] = anchor.into();
-    request["layout"] = stand_in();
+    request["layout"] = stand_in(None);
     let reply = connection.call("session.new_split", request).await?;
     let holder = first_block(&reply);
     let moved = async {
-        let lifted = Lifted::lift(connection, mover, from, window).await?;
-        let shell = lifted.transfer(connection, session_id).await?;
+        let mut lifted = Lifted::lift(connection, mover, from, window).await?;
+        lifted.transfer(connection, session_id).await?;
         let swapped = swap(connection, session_id, &mover.block_id, &holder);
         // Ask for the focus at once, so that no key goes to the pane beside it.
         let focused = focus(connection, session_id, &mover.block_id);
         let swapped = swapped.await;
         focused.await;
         if swapped.is_err() {
-            lifted.transfer_back(connection, session_id, shell).await;
+            lifted.transfer_back(connection, session_id).await;
         }
         swapped.map(|()| lifted)
     };
@@ -169,11 +379,12 @@ async fn go_home(
         .as_ref()
         .is_some_and(|view| view.session_id == from.session_id);
     if stays && is_alone(window) {
-        bail!("{} is already in {label}", mover.name);
+        let text = format!("{} is already in {label}", mover.name);
+        return Err(Refused(text).into());
     }
     let others = away.iter().filter(|other| other.block_id != mover.block_id);
     let taken = taken_names(view.as_ref(), others, root);
-    let lifted = Lifted::lift(connection, mover, from, window).await?;
+    let mut lifted = Lifted::lift(connection, mover, from, window).await?;
     let into = match view {
         _ if stays => from.session_id.clone(),
         Some(view) => {
@@ -252,6 +463,15 @@ struct Lifted<'a> {
     stand_in: Option<String>,
     /// The window it shared, if that was the active one.
     shared: Option<&'a str>,
+    /// What keeps the session it leaves open: a shell, or a stand-in until the
+    /// move is done.
+    keeper: Option<(Keeper, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Keeper {
+    Shell,
+    StandIn,
 }
 
 impl<'a> Lifted<'a> {
@@ -268,11 +488,12 @@ impl<'a> Lifted<'a> {
                 window_id: window.window_id.clone(),
                 stand_in: None,
                 shared: None,
+                keeper: None,
             });
         }
         let request = json!({
             "session_id": from.session_id, "window_label": mover.name, "focus": false,
-            "layout": stand_in(),
+            "layout": stand_in(Some(&mover.block_id)),
         });
         let reply = connection.call("session.new_window", request).await?;
         let stand_in = first_block(&reply);
@@ -288,57 +509,67 @@ impl<'a> Lifted<'a> {
             window_id: text(&reply["window_id"]),
             stand_in: Some(stand_in),
             shared: is_active.then_some(window.window_id.as_str()),
+            keeper: None,
         })
     }
 
     /// Move its window to another session. If that fails, everything is back in
-    /// its place. Returns the shell that keeps the session open, if it needs one.
-    async fn transfer(&self, connection: &Connection, to: &str) -> Result<Option<String>> {
-        // A session that a person made ends with its last window. Leave a shell.
-        let is_last = self.stand_in.is_none() && self.from.windows.len() == 1;
-        let mut shell = None;
-        if is_last && !agents::is_managed(&self.from.label) {
-            let (session_id, block_id) = (&self.from.session_id, &self.mover.block_id);
-            let directory = working_directory(connection, session_id, block_id).await;
-            let request = json!({
-                "session_id": session_id, "layout": shell_layout(None, directory), "focus": false,
-            });
-            shell = Some(first_block(
-                &connection.call("session.new_window", request).await?,
-            ));
+    /// its place.
+    async fn transfer(&mut self, connection: &Connection, to: &str) -> Result<()> {
+        let session_id = &self.from.session_id;
+        // A session ends with its last window. One that a person made gets a
+        // shell. One for agents may end, but not before the move is done.
+        if self.stand_in.is_none() && self.from.windows.len() == 1 {
+            let (kind, layout) = match agents::is_managed(&self.from.label) {
+                true => (Keeper::StandIn, stand_in(None)),
+                false => {
+                    let block_id = &self.mover.block_id;
+                    let directory = working_directory(connection, session_id, block_id).await;
+                    (Keeper::Shell, shell_layout(None, directory))
+                }
+            };
+            let request = json!({"session_id": session_id, "layout": layout, "focus": false});
+            let reply = connection.call("session.new_window", request).await?;
+            self.keeper = Some((kind, first_block(&reply)));
         }
         let request = json!({
-            "session_id": self.from.session_id, "window_id": self.window_id, "to_session_id": to,
+            "session_id": session_id, "window_id": self.window_id, "to_session_id": to,
         });
         let transferred = connection.call("session.transfer_window", request).await;
         if let Err(error) = transferred {
-            if let Some(shell) = shell {
-                close_block(connection, &self.from.session_id, &shell).await;
-            }
             self.put_back(connection).await;
             return Err(error);
         }
-        Ok(shell)
+        Ok(())
     }
 
-    async fn transfer_back(&self, connection: &Connection, from: &str, shell: Option<String>) {
+    /// Undo a transfer. If that fails too, the agent stays in its window there.
+    async fn transfer_back(&self, connection: &Connection, from: &str) {
+        let windows = self.from.windows.iter().map(|window| &window.window_id);
+        let mut next = windows.skip_while(|window| **window != self.window_id);
         let request = json!({
-            "session_id": from, "window_id": self.window_id, "to_session_id": self.from.session_id,
+            "session_id": from, "window_id": self.window_id,
+            "to_session_id": self.from.session_id, "before_window_id": next.nth(1),
         });
-        if connection
-            .call("session.transfer_window", request)
-            .await
-            .is_ok()
-        {
-            if let Some(shell) = shell {
-                close_block(connection, &self.from.session_id, &shell).await;
-            }
+        let transferred = connection.call("session.transfer_window", request);
+        if transferred.await.is_ok() {
             self.put_back(connection).await;
+        } else {
+            self.leave(connection).await;
         }
     }
 
     /// Return it to the window it shared.
     async fn put_back(&self, connection: &Connection) {
+        match &self.keeper {
+            Some((Keeper::Shell, shell)) => {
+                close_block(connection, &self.from.session_id, shell).await;
+            }
+            Some((Keeper::StandIn, keeper)) => {
+                dismiss(connection, &self.from.session_id, keeper).await;
+            }
+            None => {}
+        }
         let Some(stand_in) = &self.stand_in else {
             return;
         };
@@ -357,6 +588,9 @@ impl<'a> Lifted<'a> {
         if let Some(stand_in) = &self.stand_in {
             dismiss(connection, session_id, stand_in).await;
         }
+        if let Some((Keeper::StandIn, keeper)) = &self.keeper {
+            dismiss(connection, session_id, keeper).await;
+        }
         let Some(window_id) = self.shared else {
             return;
         };
@@ -371,13 +605,20 @@ impl<'a> Lifted<'a> {
 
 // ── Requests ────────────────────────────────────────────────────────────────
 
+/// The label of a stand-in. It names the block whose place it keeps, if any.
+const STAND_IN: &str = "rex-tui stand-in";
+
 /// A program that waits in the place of a block until it gets a line. Should this
-/// client be gone before the move is done, Enter closes it.
-fn stand_in() -> Value {
-    shell_layout(
-        Some(["sh", "-c", "read -r _"].map(String::from).into()),
-        None,
-    )
+/// client be gone before the move is done, its label lets the next one clear up.
+fn stand_in(place_of: Option<&str>) -> Value {
+    let program = ["sh", "-c", "read -r _"].map(String::from);
+    let mut layout = shell_layout(Some(program.into()), None);
+    let label = match place_of {
+        Some(block_id) => format!("{STAND_IN} for {block_id}"),
+        None => STAND_IN.to_string(),
+    };
+    layout["block"]["label"] = label.into();
+    layout
 }
 
 /// End a stand-in. Closing a block whose program is just starting can hold up
@@ -742,4 +983,44 @@ async fn sort_agent(
     let request = json!({"session_id": into, "window_id": window.window_id, "label": name});
     connection.call("session.set_window_label", request).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reason_is_for_a_person() {
+        let reason = |code: &str, message: &str| {
+            why(&anyhow::Error::new(RexError {
+                code: code.into(),
+                message: message.into(),
+            }))
+        };
+        for (code, message, text) in [
+            (
+                "conflict",
+                "limit reached: window window:01-ab would have 65 panes, more than its maximum of 64",
+                "that window has no room for more panes",
+            ),
+            (
+                "session_not_found",
+                "session session:01-ab",
+                "the session has ended",
+            ),
+            (
+                "not_found",
+                "block block:01-ab",
+                "the pane or window there is gone",
+            ),
+            (
+                "conflict",
+                "block block:01-ab is being moved",
+                "block is being moved",
+            ),
+        ] {
+            assert_eq!(reason(code, message), text);
+        }
+        assert_eq!(why(&anyhow::anyhow!("connection lost")), "connection lost");
+    }
 }

@@ -24,7 +24,8 @@ use crate::elsewhere::{self, Elsewhere, Peer, Survey};
 use crate::keys::{self, Action, Direction};
 use crate::layout::{Border, PlacedLayer, SessionView, Window, centered, inner};
 use crate::moves::{
-    self, Away, Landed, Mover, Place, Target, place_of, sort_agents, start_agent, working_directory,
+    self, Away, Failure, Landed, Mover, Place, Target, place_of, sort_agents, start_agent,
+    working_directory,
 };
 use crate::overlay::{
     AgentAction, AgentMenu, Confirm, ConfirmAction, Help, LaunchMenu, Overlay, Picker, PickerKind,
@@ -37,6 +38,9 @@ use crate::ui;
 
 const MESSAGE_TIME: Duration = Duration::from_millis(1500);
 const ERROR_TIME: Duration = Duration::from_secs(8);
+const HOLD_TIME: Duration = Duration::from_secs(3);
+/// How long a move of another client can take, over a slow network too.
+const MOVE_TIME: Duration = Duration::from_secs(10);
 /// How long to try to get a lost server back.
 const RECONNECT_TIME: Duration = Duration::from_secs(10);
 const REMOTE_RECONNECT_TIME: Duration = Duration::from_secs(300);
@@ -118,11 +122,16 @@ pub enum Message {
         from: String,
         /// Whether it was to come to the current pane or session.
         pulled: bool,
-        result: Result<Landed>,
+        result: Result<Landed, Failure>,
+    },
+    /// What a lost connection left of a move was cleared away.
+    MoveUndone {
+        name: String,
     },
 }
 
 /// A place to come back to.
+#[derive(Clone)]
 struct Spot {
     session_id: String,
     window_id: String,
@@ -218,6 +227,8 @@ pub struct App {
     pub prompt: Option<Prompt>,
     pub confirm: Option<Confirm>,
     pub message: Option<(String, Instant)>,
+    /// Until when a key doesn't take the message away.
+    message_held: Instant,
     pub bells: HashSet<String>,
     pub animation_frame: usize,
     pub hits: Vec<(Rect, Hit)>,
@@ -226,8 +237,11 @@ pub struct App {
     /// The agent that was gone to last, and where from.
     last_agent: Option<String>,
     came_from: Option<Spot>,
-    /// Whether an agent is on its way to another place.
-    moving: bool,
+    /// While an agent is on its way to another place, where `came_from` was
+    /// before.
+    moving: Option<Option<Spot>>,
+    /// The agent whose move a lost connection cut short.
+    interrupted: Option<String>,
     /// Views of sessions that are not on screen, for the session list.
     session_views: HashMap<String, SessionView>,
     prefix_pressed: bool,
@@ -282,6 +296,7 @@ impl App {
             prompt: None,
             confirm: None,
             message: None,
+            message_held: now,
             bells: HashSet::new(),
             animation_frame: 0,
             hits: Vec::new(),
@@ -289,7 +304,8 @@ impl App {
             directories: HashMap::new(),
             last_agent: None,
             came_from: None,
-            moving: false,
+            moving: None,
+            interrupted: None,
             session_views: HashMap::new(),
             prefix_pressed: false,
             hints_due: None,
@@ -327,6 +343,7 @@ impl App {
                 Message::Notice(format!("Moved {agents} into sessions by repository"))
             }))
         });
+        self.undo_interrupted_moves();
         Ok(())
     }
 
@@ -600,6 +617,14 @@ impl App {
         }
     }
 
+    /// Say what went wrong, for long enough to be read while typing goes on.
+    fn report_problem(&mut self, text: String) {
+        let now = Instant::now();
+        self.message = Some((text, now + ERROR_TIME));
+        self.message_held = now + HOLD_TIME;
+        self.dirty = true;
+    }
+
     pub fn notice(&mut self, text: impl Into<String>) {
         self.message = Some((text.into(), Instant::now() + MESSAGE_TIME));
         self.dirty = true;
@@ -810,6 +835,18 @@ impl App {
                 self.dirty = true;
             }
             Message::Notice(text) => self.notice(text),
+            Message::MoveUndone { name } => {
+                let agents = self.agents.by_block.iter();
+                let mut profiles = agents.map(|(block_id, agent)| self.profile(block_id, agent));
+                let place = profiles
+                    .find(|profile| profile.name == name)
+                    .map(|profile| profile.place);
+                let place = place.filter(|place| !place.is_empty());
+                let place = place.map_or(String::new(), |place| format!(". It is in {place}"));
+                self.report_problem(format!(
+                    "The connection was lost while {name} was moving{place}"
+                ));
+            }
             Message::Moved {
                 block_id,
                 name,
@@ -1252,6 +1289,8 @@ impl App {
         let bootstrap = json!({"event_scope": "all", "attach_session_ids": []});
         drop(self.connection.call("session.bootstrap", bootstrap));
         self.refresh_sessions();
+        self.moving = None;
+        self.undo_interrupted_moves();
         let connection = self.connection.clone();
         let messages = self.messages.clone();
         let is_remote = self.server.is_remote();
@@ -1468,7 +1507,7 @@ impl App {
             }
             return;
         }
-        if self.message.take().is_some() {
+        if self.message_held <= Instant::now() && self.message.take().is_some() {
             self.dirty = true;
         }
         let merged = keys::merge(event);
@@ -3059,7 +3098,7 @@ impl App {
     }
 
     fn move_agent(&mut self, block_id: &str, target: Target, pulled: bool) {
-        if self.moving {
+        if self.moving.is_some() {
             self.notice("Another agent is still on its way");
             return;
         }
@@ -3067,10 +3106,13 @@ impl App {
             self.notice("That agent is gone");
             return;
         };
+        self.moving = Some(self.came_from.clone());
+        // What went wrong before is not about this move.
+        self.message = None;
+        self.message_held = Instant::now();
         if pulled {
             self.remember_spot(block_id, false);
         }
-        self.moving = true;
         let away = self.agents_away();
         let home = self.link.home.clone();
         self.background(|connection| async move {
@@ -3085,15 +3127,44 @@ impl App {
         });
     }
 
-    fn agent_moved(&mut self, block_id: &str, name: &str, pulled: bool, result: Result<Landed>) {
-        self.moving = false;
+    /// Clear up after moves that lost their connection, this client's own or
+    /// another's.
+    fn undo_interrupted_moves(&mut self) {
+        let own = self.interrupted.take();
+        let wait = if own.is_some() {
+            Duration::ZERO
+        } else {
+            MOVE_TIME
+        };
+        self.background(|connection| async move {
+            moves::undo_interrupted(&connection, wait).await?;
+            if own.is_some() {
+                // The agents are known again a moment after a connection.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Ok(own.map(|name| Message::MoveUndone { name }))
+        });
+    }
+
+    fn agent_moved(
+        &mut self,
+        block_id: &str,
+        name: &str,
+        pulled: bool,
+        result: Result<Landed, Failure>,
+    ) {
+        let came_from = self.moving.take();
         let landed = match result {
             Ok(landed) => landed,
-            Err(error) => {
-                // Nothing that went wrong may pass unread.
-                let text = format!("{name} stays where it is: {error:#}");
-                self.message = Some((text, Instant::now() + ERROR_TIME));
-                self.dirty = true;
+            Err(failure) => {
+                self.came_from = came_from.flatten();
+                if failure.interrupted {
+                    // Once the connection is back, more can be said.
+                    self.interrupted = Some(name.to_string());
+                } else {
+                    self.report_problem(failure.text);
+                    self.refresh_agent_sessions();
+                }
                 return;
             }
         };

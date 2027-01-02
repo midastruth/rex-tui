@@ -124,7 +124,8 @@ rex-tui -S build
 
 - 不同位置的同名 repo 会带上上级目录,例如 `agent-other/web`。git worktree 算单独的 repo。
 - `Alt-a` 列出所有 agent 和它们的 repo,输入 repo 名可以筛选。浮层里用 `Alt-←→` 切换同一个 repo 的 agent。
-- 在浮层里,`前缀 X` 和 `前缀 R` 只关闭或重命名当前 agent。在会话列表里对有多个窗口的 agent 会话按 `Ctrl-x` 会先确认。
+- 在 agent 会话里,`前缀 X` 和 `前缀 R` 只关闭或重命名当前 agent,关闭前会先确认,同一窗口里的其他窗格不受影响。
+  在会话列表里对有多个窗口的 agent 会话按 `Ctrl-x` 会先确认。
 - 旧版本为每个 agent 建了一个会话。rex-tui 启动时会把它们移到所属 repo 的会话里,程序不会中断。
 - 会话里最后一个 agent 退出后,会话自动消失。
 
@@ -147,7 +148,8 @@ agent 属于哪个 repo 由启动时的目录决定,显示在哪里由你决定�
 - 一个窗口里可以放多个 agent,也可以和 nvim、shell 混排。关闭 agent 不影响旁边的窗格。
 - 不在原会话里的 agent,选择器会标出位置,例如 `↗ work:0`。可以按 repo、名字、状态和位置搜索。
 - `Ctrl-Alt-a` 回到去 agent 之前的会话、窗口和窗格,放大状态也会恢复。
-- 移动失败时 agent 和布局保持原样,状态栏会显示原因。
+- 移动失败时 agent 留在原处,布局、焦点和放大状态都会还原,状态栏会说明 agent 在哪里和失败原因,至少显示 3 秒。
+- 移动途中断线时 agent 继续运行。重新连接后,rex-tui 会清理移到一半的布局,并说明 agent 现在在哪里;这种情况下放大状态可能不会还原。
 - 手动在 shell 里启动的 agent 也能移动,送回时进入它所在 repo 的会话。如果它是会话里唯一的窗格,原处会留下一个 shell。
 - 归属记在 Rex 的窗格标签里,例如 `pi-1 @ ~/web`,所以退出或重新连接后都还在,其他 rex-tui 客户端也认得。
 - 只能在同一台 Rex server 内移动。
@@ -183,7 +185,7 @@ macOS 上打开目录和复制用系统自带的 `open` 和 `pbcopy`。
 
 ```sh
 cargo test
-cargo build && python3 tests/e2e.py   # 加 main 或 moving 只跑一部分。 只在 Linux 上跑,需要 rex 和 tmux(有 sshd 时也测远程),使用独立的 HOME 和 XDG_RUNTIME_DIR,不碰现有会话
+cargo build && python3 tests/e2e.py   # 加 main、moving、closing 或 failing 只跑一部分。 只在 Linux 上跑,需要 rex 和 tmux(有 sshd 时也测远程),使用独立的 HOME 和 XDG_RUNTIME_DIR,不碰现有会话
 ```
 
 发布新版本:在 PR 里改 `Cargo.toml` 的版本号(并运行 `cargo build` 更新 `Cargo.lock`),合并到 `main` 后,
