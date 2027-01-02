@@ -2171,6 +2171,17 @@ impl App {
                     Ok(None)
                 });
             }
+            Action::SplitBestFit => {
+                let (Some(window), Some(focused)) = (window, focused) else {
+                    return;
+                };
+                let cell = self.outer.cell;
+                let horizontal = window.splits_side_by_side(&focused, view.content, cell);
+                self.perform(Action::Split {
+                    horizontal,
+                    full: false,
+                });
+            }
             Action::KillPane => {
                 let Some(focused) = focused else { return };
                 self.close_block(&session_id, &focused);
