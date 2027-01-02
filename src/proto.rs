@@ -21,7 +21,24 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 const API_REVISION: u32 = 31;
 const TERMINAL_SUBPROTOCOL: &str = "rex.data.terminal.v1";
 
-type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>;
+/// The calls that wait for a reply. None once the connection is lost: a call that
+/// is made after that would wait forever.
+type Pending = Arc<Mutex<Option<HashMap<String, oneshot::Sender<Result<Value>>>>>>;
+
+/// A request that the server answered with an error.
+#[derive(Debug)]
+pub struct RexError {
+    pub code: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for RexError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RexError {}
 
 pub enum ControlMessage {
     Event(Value),
@@ -89,7 +106,7 @@ impl Connection {
 
         let (mut sink, mut source) = websocket.split();
         let (outgoing, mut requests) = mpsc::unbounded_channel::<Message>();
-        let pending: Pending = Pending::default();
+        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
 
         tokio::spawn(async move {
             while let Some(message) = requests.recv().await {
@@ -122,10 +139,17 @@ impl Connection {
                     }
                     Some("response") => {
                         let id = value["id"].as_str().unwrap_or_default();
-                        let waiting = reader_pending.lock().unwrap().remove(id);
+                        let mut waiting = reader_pending.lock().unwrap();
+                        let waiting = waiting.as_mut().and_then(|calls| calls.remove(id));
                         if let Some(waiting) = waiting {
                             let result = match value["error"]["message"].as_str() {
-                                Some(message) => Err(anyhow!("{message}")),
+                                Some(message) => Err(anyhow::Error::new(RexError {
+                                    code: value["error"]["code"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    message: message.to_string(),
+                                })),
                                 None => Ok(value["payload"].take()),
                             };
                             let _ = waiting.send(result);
@@ -134,7 +158,7 @@ impl Connection {
                     _ => {}
                 }
             }
-            reader_pending.lock().unwrap().clear();
+            *reader_pending.lock().unwrap() = None;
             let _ = events.send(ControlMessage::Closed);
         });
 
@@ -155,7 +179,9 @@ impl Connection {
     ) -> impl Future<Output = Result<Value>> + Send + use<> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
         let (sender, receiver) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id.clone(), sender);
+        if let Some(calls) = self.pending.lock().unwrap().as_mut() {
+            calls.insert(id.clone(), sender);
+        }
         let request = json!({"type": "request", "id": id, "method": method, "payload": payload});
         let sent = self.outgoing.send(Message::text(request.to_string()));
         async move {

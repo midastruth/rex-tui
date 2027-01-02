@@ -81,6 +81,9 @@ pub struct Agents {
     seen: HashSet<String>,
     /// Agents whose blocks closed just now, and whether they had been seen.
     closed: HashMap<String, (Instant, Agent, bool)>,
+    /// Agents in no window. Rex keeps a closed pane running for a minute, so that
+    /// it can be brought back, but to the person it is gone.
+    unplaced: HashMap<String, Agent>,
 }
 
 impl Agents {
@@ -94,6 +97,14 @@ impl Agents {
         status: &Value,
         visible: bool,
     ) {
+        let unplaced = self.unplaced.remove(block_id);
+        // One that another session reports has moved there.
+        let stays_unplaced = unplaced
+            .as_ref()
+            .is_some_and(|agent| agent.session_id == session_id);
+        if let Some(agent) = unplaced {
+            self.by_block.insert(block_id.to_string(), agent);
+        }
         let records = status["records"]
             .as_array()
             .map(Vec::as_slice)
@@ -124,6 +135,12 @@ impl Agents {
                 self.seen.insert(block_id.to_string());
             }
         }
+        // A script can hide its name. Then the process that reported tells.
+        let child = process["child"]["pid"].as_u64();
+        let reported_itself = child.is_some()
+            && records
+                .iter()
+                .any(|record| record["owner"]["pid"].as_u64() == child);
         let previous = self.by_block.get(block_id);
         let was = previous.map_or(State::Unknown, |agent| agent.state);
         if reported != State::Done {
@@ -145,9 +162,42 @@ impl Agents {
             state,
             changed,
             cwd: foreground["cwd"].as_str().unwrap_or_default().to_string(),
-            owns_terminal: runs_tool(&process["child"]).is_some(),
+            owns_terminal: reported_itself || runs_tool(&process["child"]).is_some(),
         };
-        self.by_block.insert(block_id.to_string(), agent);
+        match stays_unplaced {
+            true => {
+                self.by_block.remove(block_id);
+                self.unplaced.insert(block_id.to_string(), agent)
+            }
+            false => self.by_block.insert(block_id.to_string(), agent),
+        };
+    }
+
+    /// Learn which blocks are in the windows of a session.
+    pub fn place(&mut self, session_id: &str, is_placed: impl Fn(&str) -> bool) {
+        let here = |agent: &Agent| agent.session_id == session_id;
+        let gone = self
+            .by_block
+            .extract_if(|block_id, agent| here(agent) && !is_placed(block_id));
+        let gone: Vec<_> = gone.collect();
+        let back = self
+            .unplaced
+            .extract_if(|block_id, agent| here(agent) && is_placed(block_id));
+        self.by_block.extend(back);
+        self.unplaced.extend(gone);
+    }
+
+    /// Whether a session has agents, in a window or not.
+    pub fn any_in(&self, session_id: &str) -> bool {
+        let mut agents = self.by_block.values().chain(self.unplaced.values());
+        agents.any(|agent| agent.session_id == session_id)
+    }
+
+    pub fn leave_session(&mut self, session_id: &str) {
+        self.by_block
+            .retain(|_, agent| agent.session_id != session_id);
+        self.unplaced
+            .retain(|_, agent| agent.session_id != session_id);
     }
 
     /// Returns whether there was finished work that had not been seen.
@@ -170,19 +220,22 @@ impl Agents {
         self.closed
             .retain(|_, (since, ..)| now.duration_since(*since) < MOVE_TIME);
         let seen = self.seen.remove(block_id);
-        if let Some(agent) = self.by_block.remove(block_id) {
+        let unplaced = self.unplaced.remove(block_id);
+        if let Some(agent) = self.by_block.remove(block_id).or(unplaced) {
             self.closed.insert(block_id.to_string(), (now, agent, seen));
         }
     }
 
     pub fn remove(&mut self, block_id: &str) {
         self.by_block.remove(block_id);
+        self.unplaced.remove(block_id);
         self.seen.remove(block_id);
     }
 
     /// Forget the agents, but not what the person has seen of them.
     pub fn clear(&mut self) {
         self.by_block.clear();
+        self.unplaced.clear();
     }
 
     fn count(&self, state: State) -> usize {
@@ -398,6 +451,28 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_agent_is_gone_until_it_is_brought_back() {
+        let mut agents = Agents::default();
+        report(&mut agents, "working", false);
+        agents.place("s", |_| false);
+        assert!(agents.by_block.is_empty() && agents.any_in("s"));
+        // It still runs for a while.
+        let process = json!({"foreground": {"script": "/opt/bin/pi"}});
+        let status = json!({"records": [{"state": "idle"}]});
+        agents.update("s", "b", &process, &status, false);
+        assert!(agents.by_block.is_empty());
+        agents.place("other", |_| true);
+        assert!(agents.by_block.is_empty());
+        agents.place("s", |block_id| block_id == "b");
+        assert!(agents.by_block["b"].state == State::Done);
+        // One that went to another session closes here.
+        agents.place("s", |_| false);
+        agents.close("b");
+        assert!(!agents.any_in("s"));
+        assert_eq!(report(&mut agents, "idle", false), State::Done);
+    }
+
+    #[test]
     fn a_tag_says_where_an_agent_belongs() {
         for (root, tag_of_it) in [
             ("/home/me/src/web", "pi-1 @ ~/src/web"),
@@ -415,6 +490,23 @@ mod tests {
         let long = tag("审查", &format!("/srv/{}", "目录/".repeat(60)), "/home/me");
         assert_eq!(long.chars().count(), TAG_LENGTH);
         assert_eq!(read_tag(&long, "/home/me"), Some(("审查".into(), None)));
+    }
+
+    #[test]
+    fn a_shell_that_runs_an_agent_is_not_the_agents_terminal() {
+        let owns = |child: Value, owner: u64| {
+            let process = json!({"child": child, "foreground": {"pid": 7, "name": "bash"}});
+            let status = json!({"records": [
+                {"state": "idle", "effective_app": "pi", "owner": {"pid": owner}},
+            ]});
+            let mut agents = Agents::default();
+            agents.update("s", "b", &process, &status, false);
+            agents.by_block["b"].owns_terminal
+        };
+        assert!(owns(json!({"pid": 7, "name": "bash"}), 7));
+        assert!(owns(json!({"pid": 5, "script": "/opt/bin/pi"}), 7));
+        assert!(!owns(json!({"pid": 5, "name": "bash"}), 7));
+        assert!(!owns(json!(null), 7));
     }
 
     #[test]

@@ -125,7 +125,7 @@ fn draw_message_line(app: &App, buffer: &mut Buffer, drawn: &mut Drawn) {
         drawn.cursor = Some((Position::new(line.x + column, line.y), CursorShape::Block));
     } else if let Some((message, _)) = &app.message {
         fill(buffer, line, highlight());
-        put(buffer, line, 0, message, highlight());
+        put_cut(buffer, line, 0, message, highlight());
     }
 }
 
