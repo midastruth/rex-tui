@@ -70,6 +70,11 @@ pub enum Action {
     PiPopup,
     AgentPicker,
     AgentLauncher,
+    /// Go to the last agent, and back.
+    AgentSwitch,
+    /// What can be done with the focused agent.
+    AgentMenu,
+    SendAgentHome,
 }
 
 pub const PREFIX: &str = "C-Space";
@@ -265,6 +270,15 @@ pub const BINDINGS: &[Binding] = &[
     prefix("A", AgentLauncher, "Launch an agent"),
     root("M-a", AgentPicker, "Open agent picker"),
     root("M-A", AgentLauncher, "Launch an agent"),
+    // Agents that move
+    prefix("C-a", AgentSwitch, "Go to the last agent, and back"),
+    root("C-M-a", AgentSwitch, "Go to the last agent, and back"),
+    prefix("m", AgentMenu, "Move, rename or kill the focused agent"),
+    prefix(
+        "b",
+        SendAgentHome,
+        "Send the focused agent back to its session",
+    ),
 ];
 
 impl Action {
@@ -286,7 +300,9 @@ impl Action {
             | ChooseAnySession | ChooseServer | Detach | UndoClose => "Sessions",
             Action::CopyMode | CopyModePageUp | Paste => "Copy and paste",
             FileManager | HunkDiff | Nvim | FindFiles | PiPopup => "Tools",
-            AgentPicker | AgentLauncher => "Agents",
+            AgentPicker | AgentLauncher | AgentSwitch | Action::AgentMenu | SendAgentHome => {
+                "Agents"
+            }
         }
     }
 }
@@ -356,6 +372,9 @@ pub fn hints(popup: bool, managed: bool) -> Vec<Hint> {
             Nvim => "Open nvim",
             FindFiles => "Find files",
             PiPopup => "Open Pi popup",
+            AgentSwitch => "Last agent, and back",
+            Action::AgentMenu => "Move this agent",
+            SendAgentHome => "Send agent home",
             _ => binding.note,
         };
         if !hints.iter().any(|hint| hint.note == note) {
@@ -645,9 +664,9 @@ mod tests {
     fn hints_cover_every_action_after_the_prefix() {
         let hints = hints(false, false);
         let keys: Vec<&str> = hints.iter().map(|hint| hint.key).collect();
-        assert_eq!(keys[..6], ["0…9", "a", "A", "c", "C", "d"]);
-        let named = ["C-Space", "PageUp", "Space", "Tab"];
-        assert_eq!(keys[keys.len() - 4..], named);
+        assert_eq!(keys[..6], ["0…9", "a", "A", "b", "c", "C"]);
+        let named = ["C-Space", "C-a", "PageUp", "Space", "Tab"];
+        assert_eq!(keys[keys.len() - 5..], named);
         let mut actions = Vec::new();
         for binding in BINDINGS.iter().filter(|binding| binding.needs_prefix) {
             let family = matches!(binding.action, Focus(_) | Resize(_) | SelectWindow(_));
@@ -709,6 +728,7 @@ mod tests {
             // Older keyboard protocols, then Kitty's.
             assert_eq!(press('A', none), Some(AgentLauncher));
             assert_eq!(press('a', shift), Some(AgentLauncher));
+            assert_eq!(press('a', KeyModifiers::CONTROL), Some(AgentSwitch));
             assert_eq!(press('u', none), None);
         }
         assert_eq!(lookup(key(KeyCode::Char('i'), none), true), Some(PiPopup));

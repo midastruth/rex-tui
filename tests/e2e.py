@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive rex-tui in a real terminal (tmux) against a private Rex server.
 
-Usage: cargo build && python3 tests/e2e.py
+Usage: cargo build && python3 tests/e2e.py [main | moving]
 Needs `rex` and `tmux`, and `sshd` for the part about other machines. Your own Rex and tmux servers are not touched.
 """
 
@@ -615,10 +615,244 @@ def remote_scenario(t: Harness, port: int) -> None:
     print("ok    the preview changes together with the selection")
 
 
+def moving_scenario(t: Harness) -> None:
+    """Agents go to other panes, windows and sessions, and back."""
+    for directory in ("web/.git", "web/src", "api/.git"):
+        (t.home / directory).mkdir(parents=True)
+    t.run("rex", "server", "start")
+    t.run("rex", "new", "other", "--cwd", str(t.home / "api"))
+
+    def sessions() -> dict[str, str]:
+        listed = json.loads(t.run("rex", "ls", "--json"))["sessions"]
+        return {session["label"]: session["session_id"] for session in listed}
+
+    def expect_sessions(what: str, *expected: str) -> None:
+        deadline = time.monotonic() + 5
+        while sorted(sessions()) != sorted(expected):
+            assert time.monotonic() < deadline, f"{what}: {sorted(sessions())}"
+            time.sleep(0.05)
+        print(f"ok    {what}")
+
+    def agents() -> list[str]:
+        """The process IDs of the agents: none may end or start because of a move."""
+        found = subprocess.run(["pgrep", "-f", f"{t.home}/bin/pi$"], capture_output=True, text=True)
+        return sorted(found.stdout.split())
+
+    def launch() -> None:
+        t.keys("M-A")
+        t.expect("the launch menu opens", r"┌ Launch agent ┐")
+        t.keys("1")
+
+    def pick(name: str) -> None:
+        t.keys("M-a")
+        t.expect("the picker opens", r"┌ Agent sessions ")
+        t.keys(name)
+        t.expect(f"and finds {name}", r" 1/\d")
+
+    t.start("new work")
+    t.status("a session opens", r"^ work:0\.1 ")
+    t.keys("cd ~/web", "Enter")
+    t.status("in a repository", r" . web ")
+    t.keys("clear; nvim x file", "Enter")
+    t.expect("with an editor", r"^nvim in web: file")
+    launch()
+    t.expect("an agent opens in the popup", r"│ agent-web:0\.1 .* 0 . pi-1 ", line=26)
+    t.keys("remember me", "Enter")
+    t.expect("and has some output", r"│remember me")
+    t.keys("C-M-a")
+    t.expect("C-M-a goes back to the editor", r"\Anvim in web: file *\n[^│]*\Z")
+    t.keys("C-M-a")
+    t.expect("and again to the agent", r"│remember me")
+    first = agents()
+    assert len(first) == 1, first
+
+    # Into the current window.
+    t.keys("C-M-a")
+    t.expect("the popup closes", r"^[^│]*$", line=12)
+    pick("pi-1")
+    t.keys("M-Right")
+    t.expect("M-Right in the picker puts the agent right of the editor", r"^nvim in web: file +│ready")
+    t.expect("with its history", r"│remember me")
+    expect_sessions("its own session ends with it", "work", "other")
+    t.status("and the focus", r"^ work:0\.2 ")
+    t.keys("finish", "Enter")
+    t.status("it works there", r"^ work:0\.2 .*agents 1[🌑-🌘]")
+    t.status("its work ends in view", r"^(?!.*agents \d)")
+    t.keys("C-M-a")
+    t.status("C-M-a goes to the editor beside it", r"^ work:0\.1 ")
+    t.keys("C-M-a")
+    t.status("and to the agent", r"^ work:0\.2 ")
+    t.keys("M-a")
+    t.expect("the picker says where it belongs, and where it is", r"● idle +pi-1 +web +↗ work:0 [\s\S]*")
+    t.expect("above the preview too", r"│ ~/web in work:0 ")
+    t.close("the picker closes")
+    t.prefix("m")
+    t.expect("prefix m has a menu for it", r"┌ pi-1 · web [\s\S]*Above the last pane +\(k\) │[\s\S]*Back to its session +\(b\) │")
+    t.keys("k")
+    t.expect("k puts it above the editor", r"\Aready[\s\S]*^─+$[\s\S]*^nvim in web: file")
+
+    # A second agent of the repository, which must not get the same name.
+    launch()
+    t.expect("another agent gets another name", r"│ agent-web:0\.1 .* 0 . pi-2 ", line=26)
+    t.expect("and runs", r"│ready +│")
+    t.prefix("m")
+    t.expect("the menu opens over the popup", r"┌ pi-2 · web ")
+    t.keys("l")
+    t.expect("two agents and an editor share a window", r"\Aready +│ready[\s\S]*^─+┴─+$[\s\S]*^nvim in web: file")
+    t.status("in one session", r"^ work:0\.2 ")
+    both = agents()
+    assert len(both) == 2 and first[0] in both, both
+
+    # Away from it.
+    t.prefix("m")
+    t.expect("the menu opens", r"┌ pi-2 · web ")
+    t.keys("w")
+    t.status("w gives it a window here", r"^ work:1\.1 .* 0 . web .* 1 . pi-2 ")
+    t.expect("of its own", r"\Aready *\n[^│─]*\Z")
+    t.prefix("m")
+    t.expect("the menu opens", r"┌ pi-2 · web ")
+    t.keys("s")
+    t.expect("s lists the other windows and sessions",
+             r"┌ Move agent to [\s\S]*other:0 api +1 pane[\s\S]*other +new window[\s\S]*work:0 \S+ +2 panes")
+    t.keys("other:0", "Enter")
+    t.status("it goes beside the shell there", r"^Moved pi-2 to other")
+    t.status("and this session is left as it was", r"^ work:0\.[12] .* 0 . web (?!.* 1 )")
+    t.expect("with its panes", r"\Aready[\s\S]*^─+$[\s\S]*^nvim in web: file")
+
+    # To an agent in another session, and back to the same layout.
+    t.keys("C-M-Down")
+    t.status("the editor has the focus", r"^ work:0\.2 ")
+    t.prefix("z")
+    t.expect("and is zoomed", r"\Anvim in web: file")
+    pick("pi-2")
+    t.expect("the picker finds the agent in the other session", r"pi-2 +web +↗ other:0 ")
+    t.keys("Enter")
+    t.status("enter goes there", r"^ other:0\.2 ")
+    t.keys("C-M-a")
+    t.status("C-M-a goes back", r"^ work:0\.2 Z ")
+    t.expect("with the zoom it had", r"\Anvim in web: file")
+    t.prefix("z")
+
+    # Names.
+    pick("pi-2")
+    t.keys("C-o")
+    t.expect("C-o in the picker has the menu too", r"┌ pi-2 · web ")
+    t.keys("r")
+    t.status("r renames it", r"^\(rename-agent\) pi-2")
+    t.keys("C-u", "reviewer", "Enter")
+    pick("reviewer")
+    t.keys("C-b")
+    t.status("C-b in the picker sends it back", r"^Moved reviewer to agent-web")
+    expect_sessions("to a session for its repository", "work", "other", "agent-web")
+    pick("reviewer")
+    t.expect("where it is at home", r"reviewer +web +\d+\w [\s\S]*")
+    t.keys("Enter")
+    t.expect("with its name", r"│ agent-web:0\.1 .* 0 . reviewer ", line=26)
+    t.prefix("b")
+    t.status("it can't go back twice", r"reviewer is already in agent-web")
+    t.keys("C-M-d")
+    t.expect("the popup closes", r"^[^│]*$", line=3)
+
+    # The client ends, the agents stay where they are.
+    t.keys("C-M-d")
+    t.expect("rex-tui detaches", r"detached \(from session work\)")
+    t.end()
+    t.start("attach work")
+    t.expect("a new one shows the agent in its place", r"\Aready[\s\S]*^─+$[\s\S]*^nvim in web: file")
+    t.keys("M-a")
+    t.expect("and knows where the agents belong", r"2/2[\s\S]*pi-1 +web +↗ work:0 ")
+    t.close("the picker closes")
+
+    # Killing one leaves the others.
+    t.keys("C-M-Up")
+    t.status("the agent has the focus", r"^ work:0\.1 ")
+    t.prefix("b")
+    t.status("prefix b sends it back", r"^Moved pi-1 to agent-web")
+    t.expect("the editor has the window to itself", r"\Anvim in web: file *\n[^│─]*\Z")
+    assert agents() == both, (agents(), both)
+    print("ok    no agent was started again")
+    pick("pi-1")
+    t.keys("M-Left")
+    t.expect("it comes back on the left", r"^ready +│nvim in web: file")
+    t.expect("with its history", r"^remember me +│")
+    pick("pi-1")
+    t.keys("C-x")
+    t.expect("C-x ends it", r"0/1")
+    t.close("the picker closes")
+    t.expect("and only it", r"\Anvim in web: file *\n[^│─]*\Z")
+    assert len(agents()) == 1
+
+    # An agent that was started by hand, alone in a session.
+    t.run("rex", "new", "solo", "--cwd", str(t.home / "api"), "--", "bash", "-ic", "pi; bash")
+    t.keys("M-a")
+    t.expect("the picker has an agent in an ordinary session", r" pi +api +↗ solo:0 ")
+    t.keys("solo", "Enter")
+    t.status("and goes there", r"^ solo:0\.1 ")
+    t.keys("mine", "Enter")
+    t.expect("it takes input", r"^mine")
+    t.prefix("b")
+    t.status("it goes to its repository", r"^Moved pi to agent-api")
+    t.status("a shell keeps its session", r"^ solo:0\.1 .* 0 . api ")
+    expect_sessions("which has a session now", "work", "other", "solo", "agent-web", "agent-api")
+    pick("api")
+    t.expect("and it has a number", r"pi-1 +api ")
+    t.keys("Enter")
+    t.expect("it opens in the popup", r"│ agent-api:0\.1 ", line=26)
+    t.expect("it kept running", r"│mine")
+    t.keys("C-M-d")
+    t.expect("the popup closes", r"^[^│]*$", line=12)
+
+    t.status("the shell's session is back", r"^ solo:0\.1 ")
+
+    # Pi has a session of its own, and only one.
+    t.prefix("i")
+    t.expect("Pi opens", r"│ agent-pi-alyn:0\.1 ", line=27)
+    t.expect("and runs", r"│ready")
+    t.prefix("m")
+    t.expect("the menu opens", r"┌ pi-alyn · ")
+    t.keys("l")
+    t.status("Pi comes here", r"^ solo:0\.2 ")
+    expect_sessions("and its session ends", "work", "other", "solo", "agent-web", "agent-api")
+    t.keys("C-M-a")
+    t.status("the shell has the focus", r"^ solo:0\.1 ")
+    t.prefix("i")
+    t.status("prefix i goes to Pi where it is", r"^ solo:0\.2 ")
+    t.prefix("b")
+    t.status("prefix b sends it back", r"^Moved pi-alyn to agent-pi-alyn")
+    t.status("out of this window", r"^ solo:0\.1 ")
+
+    # A move that fails changes nothing.
+    for _ in range(63):
+        t.run("rex", "api", "call", "session.new_split", json.dumps({
+            "session_id": sessions()["solo"], "direction": "vertical", "side": "before",
+            "layout": {"block": {"flavor": "com.superlogical.terminal.shell", "options": {"command": ["sleep", "99"]}}},
+        }))
+    pick("reviewer")
+    t.keys("M-Right")
+    t.status("a full window takes no agent, and says so", r"^reviewer stays where it is: .*limit")
+    pick("reviewer")
+    t.expect("the agent is still at home", r"reviewer +web +\d+\w ")
+    t.close("the picker closes")
+    t.prefix("s")
+    t.expect("the session list opens", r"┌ Sessions ")
+    t.keys("solo", "C-x")
+    t.expect("and ends the full session", r"0/\d")
+
+
 def main() -> None:
     for program in ("rex", "tmux"):
         if not shutil.which(program):
             sys.exit(f"{program} is required")
+    chosen = sys.argv[1] if len(sys.argv) > 1 else None
+    if chosen not in (None, "main", "moving"):
+        sys.exit(__doc__)
+    for name in ("main", "moving"):
+        if chosen in (None, name):
+            run_scenario(name)
+    print("all passed")
+
+
+def run_scenario(chosen: str) -> None:
     with tempfile.TemporaryDirectory(prefix="rex-tui-") as directory:
         home = Path(directory)
         (home / "bin").mkdir()
@@ -630,6 +864,9 @@ def main() -> None:
         t = Harness(home)
         sshd = None
         try:
+            if chosen == "moving":
+                moving_scenario(t)
+                return
             scenario(t)
             if shutil.which("sshd", path=SSHD_PATH):
                 sshd, port = start_sshd(t)
@@ -644,7 +881,6 @@ def main() -> None:
                 subprocess.run(["rex", "server", "stop"], env=far, capture_output=True)
             subprocess.run([*t.tmux, "kill-server"], env=t.env, capture_output=True)
             subprocess.run(["rex", "server", "stop"], env=t.env, capture_output=True)
-    print("all passed")
 
 
 if __name__ == "__main__":

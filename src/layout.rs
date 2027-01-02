@@ -41,6 +41,8 @@ pub struct Layer {
 #[derive(Deserialize, Clone, Debug)]
 pub struct Block {
     pub block_id: String,
+    #[serde(default)]
+    pub label: String,
     pub owner: Option<String>,
 }
 

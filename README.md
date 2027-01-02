@@ -7,6 +7,7 @@ rex-tui 像 `tmux attach` 一样接上去,界面和快捷键照搬
 
 ![主界面](docs/main.png)
 ![Agent 选择器](docs/picker.png)
+![拉到当前窗口的两个 agent](docs/agents.png)
 
 ## 安装
 
@@ -91,6 +92,8 @@ rex-tui -S build
 | `前缀 [` | 复制模式(vi 键位,`v` 选择,`y` 复制) |
 | `前缀 g` / `v` / `V` / `i` | hunk diff / nvim / fzf 找文件 / Pi 弹窗 |
 | `Alt-a` / `Alt-Shift-a`(或 `前缀 a` / `前缀 A`) | Agent 选择器 / 启动 agent |
+| `Ctrl-Alt-a`(或 `前缀 Ctrl-a`) | 在工作环境和上一个 agent 之间来回切换 |
+| `前缀 m` / `前缀 b` | 移动、重命名或关闭当前 agent / 把它送回原会话 |
 | `Ctrl-Alt-d` | 退出客户端,或关闭弹窗 |
 
 放大窗格时,状态栏的会话名后面会出现 `Z`。
@@ -125,6 +128,30 @@ rex-tui -S build
 - 旧版本为每个 agent 建了一个会话。rex-tui 启动时会把它们移到所属 repo 的会话里,程序不会中断。
 - 会话里最后一个 agent 退出后,会话自动消失。
 
+#### 移动 agent
+
+agent 属于哪个 repo 由启动时的目录决定,显示在哪里由你决定。移动时程序一直在运行,对话、目录和终端历史都不变。
+
+在 `Alt-a` 选择器里,对选中的 agent:
+
+| 按键 | 作用 |
+| --- | --- |
+| `Alt-←↓↑→` | 拉到当前窗格的左、下、上、右边 |
+| `Ctrl-b` | 送回所属 repo 的会话 |
+| `Ctrl-o` | 打开菜单:四个方向、当前会话的独立窗口、其他会话或窗口、送回、重命名、关闭 |
+| `回车` | 去 agent 所在的位置,在所属会话里的用浮层打开 |
+| `Ctrl-x` / `Ctrl-r` | 关闭它 / 关闭所有匹配的空闲 agent |
+
+焦点在 agent 上时(包括浮层里),`前缀 m` 打开同一个菜单,`前缀 b` 直接送回。
+
+- 一个窗口里可以放多个 agent,也可以和 nvim、shell 混排。关闭 agent 不影响旁边的窗格。
+- 不在原会话里的 agent,选择器会标出位置,例如 `↗ work:0`。可以按 repo、名字、状态和位置搜索。
+- `Ctrl-Alt-a` 回到去 agent 之前的会话、窗口和窗格,放大状态也会恢复。
+- 移动失败时 agent 和布局保持原样,状态栏会显示原因。
+- 手动在 shell 里启动的 agent 也能移动,送回时进入它所在 repo 的会话。如果它是会话里唯一的窗格,原处会留下一个 shell。
+- 归属记在 Rex 的窗格标签里,例如 `pi-1 @ ~/web`,所以退出或重新连接后都还在,其他 rex-tui 客户端也认得。
+- 只能在同一台 Rex server 内移动。
+
 `hunk`、`nvim`、`fzf`、`bat`、`pi`、`xdg-open`、`wl-copy` 需要自行安装,缺少时只影响对应的键。
 macOS 上打开目录和复制用系统自带的 `open` 和 `pbcopy`。
 
@@ -141,6 +168,7 @@ macOS 上打开目录和复制用系统自带的 `open` 和 `pbcopy`。
 - 同一个 repo 的 agent 共用一个会话,tmux-argos 是每个 agent 一个会话。
 - 按前缀后底部有按键提示,样式照搬 [cosmos-nvim](https://github.com/midastruth/cosmos-nvim) 的 which-key。
   相同作用的键只列一个,`hjkl`、`HJKL` 和数字各占一行。
+- agent 可以移到任意窗格、窗口和会话再送回(`前缀 m`、`前缀 b`、`Ctrl-Alt-a`),tmux-argos 没有这个功能。
 - 多了 `前缀 空格`(列出所有主机的会话)、`前缀 U`(恢复刚刚关闭的窗格或窗口)和 `前缀 S`(选择主机)。
 - 连接其他机器时,`前缀 o` 不可用,因为本机的文件管理器看不到那边的目录。
 - 窗口没有改过名时,标签显示当前目录。
@@ -155,7 +183,7 @@ macOS 上打开目录和复制用系统自带的 `open` 和 `pbcopy`。
 
 ```sh
 cargo test
-cargo build && python3 tests/e2e.py   # 只在 Linux 上跑,需要 rex 和 tmux(有 sshd 时也测远程),使用独立的 HOME 和 XDG_RUNTIME_DIR,不碰现有会话
+cargo build && python3 tests/e2e.py   # 加 main 或 moving 只跑一部分。 只在 Linux 上跑,需要 rex 和 tmux(有 sshd 时也测远程),使用独立的 HOME 和 XDG_RUNTIME_DIR,不碰现有会话
 ```
 
 发布新版本:在 PR 里改 `Cargo.toml` 的版本号(并运行 `cargo build` 更新 `Cargo.lock`),合并到 `main` 后,

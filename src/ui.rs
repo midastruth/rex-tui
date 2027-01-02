@@ -22,7 +22,7 @@ use crate::graphics::{Graphics, PLACEHOLDER, Part, PlaceholderReader};
 use crate::keys::{self, Action, BINDINGS, COPY_MODE_HELP, PREFIX};
 use crate::layout::{PlacedLayer, centered, inner};
 use crate::outer::underline;
-use crate::overlay::{Help, Overlay, Picker, PickerKind, SESSION_MENU, SessionMenu};
+use crate::overlay::{AgentMenu, Help, Overlay, Picker, PickerKind, SESSION_MENU, SessionMenu};
 use crate::pane::Pane;
 
 const BACKGROUND: Color = Color::Indexed(0);
@@ -91,6 +91,7 @@ pub fn draw(app: &App, buffer: &mut Buffer) -> Drawn {
         Some(Overlay::SessionMenu(menu)) => {
             draw_session_menu(menu, app.area, buffer, &mut drawn);
         }
+        Some(Overlay::AgentMenu(menu)) => draw_agent_menu(menu, app.area, buffer, &mut drawn),
         Some(Overlay::Picker(picker)) => draw_picker(picker, app.area, buffer, &mut drawn),
         Some(Overlay::Help(help)) => draw_help(help, app.area, buffer, &mut drawn),
         None if app.shows_hints => draw_hints(app, buffer, &mut drawn),
@@ -654,14 +655,37 @@ fn draw_launch_menu(selected: usize, area: Rect, buffer: &mut Buffer, drawn: &mu
         .collect();
     let width = title.len() as u16 + 2;
     let height = rows.len() as u16 + 2;
-    let frame = Rect {
+    let frame = centered_box(area, width, height);
+    draw_menu(frame, title, &rows, selected, buffer, drawn);
+}
+
+fn draw_agent_menu(menu: &AgentMenu, area: Rect, buffer: &mut Buffer, drawn: &mut Drawn) {
+    let title = format!(" {} ", menu.title);
+    let widths = menu.rows.iter().map(|(label, ..)| label.width());
+    let widest = widths
+        .max()
+        .unwrap_or(0)
+        .max(title.width().saturating_sub(6));
+    let rows: Vec<String> = menu
+        .rows
+        .iter()
+        .map(|(label, key, _)| {
+            let gap = " ".repeat(widest - label.width());
+            format!(" {label}{gap}  ({key}) ")
+        })
+        .collect();
+    let frame = centered_box(area, widest as u16 + 9, rows.len() as u16 + 2);
+    draw_menu(frame, &title, &rows, menu.selected, buffer, drawn);
+}
+
+fn centered_box(area: Rect, width: u16, height: u16) -> Rect {
+    Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
         y: area.y + area.height.saturating_sub(height) / 2,
         width,
         height,
     }
-    .intersection(area);
-    draw_menu(frame, title, &rows, selected, buffer, drawn);
+    .intersection(area)
 }
 
 /// Opens upwards from the status line, where the click was.
@@ -837,6 +861,7 @@ fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Dra
     let (frame, list, preview) = picker_areas(picker.kind, area);
     let title = match picker.kind {
         PickerKind::Agents => " Agent sessions ",
+        PickerKind::Destinations => " Move agent to ",
         PickerKind::Sessions => " Sessions ",
         PickerKind::AllSessions => " All sessions ",
         PickerKind::Windows => " Windows ",
@@ -883,15 +908,28 @@ fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Dra
     let new_session = picker.new_session();
     let keys: &[(&str, &str)] = match picker.kind {
         PickerKind::Sessions if new_session.is_some() => &[("enter", "create")],
-        PickerKind::Agents => &[("enter", "open"), ("^x", "kill"), ("^r", "kill all idle")],
+        PickerKind::Agents => &[
+            ("enter", "go"),
+            ("M-←↓↑→", "pull here"),
+            ("^b", "back"),
+            ("^o", "more"),
+            ("^x", "kill"),
+            ("^r", "kill all idle"),
+        ],
+        PickerKind::Destinations => &[("enter", "move here")],
         PickerKind::Servers => &[("enter", "connect"), ("ssh://…", "add")],
         _ => &[("enter", "switch"), ("^x", "kill")],
     };
-    let footer = row(list.height - 1);
-    let mut column = 1;
-    for (key, what) in keys {
-        column = put(buffer, footer, column, key, popup_style());
-        column = put(buffer, footer, column + 1, what, muted) + 2;
+    // Agents have more keys than fit in a line.
+    let key_lines: Vec<_> = keys.chunks(3).collect();
+    let key_height = key_lines.len() as u16;
+    for (index, keys) in key_lines.into_iter().enumerate() {
+        let line = row((list.height - key_height) + index as u16);
+        let mut column = 1;
+        for (key, what) in keys {
+            column = put(buffer, line, column, key, popup_style());
+            column = put(buffer, line, column + 1, what, muted) + 2;
+        }
     }
 
     // Not the accent colour, which would hide the colours of the states.
@@ -918,11 +956,11 @@ fn draw_picker(picker: &Picker, area: Rect, buffer: &mut Buffer, drawn: &mut Dra
     // Many themes have a `MUTED` too close to the background to read.
     let note_style = popup_style().add_modifier(Modifier::DIM);
     for (index, note) in picker.notes.iter().take(notes).enumerate() {
-        let line = row(list.height - 1 - (notes - index) as u16);
+        let line = row(list.height - key_height - (notes - index) as u16);
         put_cut(buffer, line, 2, note, note_style);
     }
     // A line stays free above the keys, or above the notes.
-    let visible = usize::from(list.height.saturating_sub(4)).saturating_sub(notes);
+    let visible = usize::from(list.height.saturating_sub(3 + key_height)).saturating_sub(notes);
     let visible = visible.max(1);
     let first = (picker.selected + 1).saturating_sub(visible);
     for (index, entry) in matches.iter().enumerate().skip(first).take(visible) {
