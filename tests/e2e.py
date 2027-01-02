@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive rex-tui in a real terminal (tmux) against a private Rex server.
 
-Usage: cargo build && python3 tests/e2e.py [main | moving]
+Usage: cargo build && python3 tests/e2e.py [main | moving | closing]
 Needs `rex` and `tmux`, and `sshd` for the part about other machines. Your own Rex and tmux servers are not touched.
 """
 
@@ -839,14 +839,141 @@ def moving_scenario(t: Harness) -> None:
     t.expect("and ends the full session", r"0/\d")
 
 
+def closing_scenario(t: Harness) -> None:
+    """Every way to close an agent ends that agent, and nothing beside it."""
+    (t.home / "web/.git").mkdir(parents=True)
+    t.run("rex", "server", "start")
+
+    def panes() -> dict[str, str]:
+        """The session of each pane that is in a window."""
+        found = {}
+        for session in json.loads(t.run("rex", "ls", "--json"))["sessions"]:
+            view = json.loads(t.run("rex", "api", "call", "-s", session["session_id"], "session.view"))
+            for window in view.get("windows") or []:
+                for layer in window["layers"]:
+                    for block in layer["blocks"]:
+                        found[block["block_id"]] = session["label"]
+        return found
+
+    def programs() -> set[str]:
+        names = "|".join(("pi", "nvim", "keys"))
+        found = subprocess.run(["pgrep", "-f", f"{t.home}/bin/({names})( |$)"], capture_output=True, text=True)
+        return set(found.stdout.split())
+
+    def expect_closed(what: str, before: dict[str, str]) -> None:
+        """One pane closed, and the others are as they were. Rex ends its program a minute later, for undo."""
+        deadline = time.monotonic() + 5
+        while len(panes()) >= len(before):
+            assert time.monotonic() < deadline, f"{what}: nothing closed\n" + "\n".join(t.screen())
+            time.sleep(0.03)
+        time.sleep(0.3)
+        after = panes()
+        assert len(after) == len(before) - 1 and after.items() <= before.items(), f"{what}: {before} {after}"
+        print(f"ok    {what}")
+
+    def launch(name: str) -> None:
+        t.keys("M-A")
+        t.expect("the launch menu opens", r"┌ Launch agent ┐")
+        t.keys("1")
+        t.expect(f"{name} opens", rf"│ agent-web:\d\.1 .* {name} ", line=26)
+        t.expect("and runs", r"│ready +│")
+
+    def pick(name: str) -> None:
+        t.keys("M-a")
+        t.expect("the picker opens", r"┌ Agent sessions ")
+        t.keys(name)
+        t.expect(f"and finds {name}", r" 1/\d")
+
+    t.start("new work")
+    t.status("a session opens", r"^ work:0\.1 ")
+    t.keys("cd ~/web; clear; nvim x file", "Enter")
+    t.expect("with an editor", r"^nvim in web: file")
+    for count, name in enumerate(("pi-1", "pi-2", "pi-3", "pi-4"), 2):
+        launch(name)
+        t.prefix("m")
+        t.expect("the menu opens", rf"┌ {name} · web ")
+        t.keys("l" if count % 2 else "j")
+        t.expect("the popup closes", r"^(?!.*│ agent-web)", line=26)
+        t.status("the agent joins the window", rf"^ work:0\.{count} |^ work:0\.\d ")
+    before = panes()
+    assert list(before.values()) == ["work"] * 5, before
+    started = programs()
+
+    pick("pi-1")
+    t.keys("C-x")
+    expect_closed("C-x in the picker closes one agent among five panes", before)
+    t.close("the picker closes")
+    before = panes()
+    pick("pi-2")
+    t.keys("C-o")
+    t.expect("the menu opens", r"┌ pi-2 · web ")
+    t.keys("x")
+    expect_closed("the menu closes one", before)
+    before = panes()
+    pick("pi-3")
+    t.keys("C-r")
+    t.status("C-r asks", r"^kill 1 matched agent\? \(y/n\)")
+    t.keys("y")
+    expect_closed("C-r closes only the agents that match", before)
+    t.close("the picker closes")
+    before = panes()
+    pick("pi-4")
+    t.keys("Enter")
+    t.status("the last agent has the focus", r"^ work:0\.2 ")
+    t.prefix("x")
+    expect_closed("prefix x closes the focused one", before)
+    assert programs() == started, "a program ended"
+    t.prefix("U")
+    t.expect("prefix U brings it back", r"^ready")
+    t.prefix("x")
+    t.expect("the editor is left", r"\Anvim in web: file *\n[^│─]*\Z")
+
+    # One that runs in a shell ends without the shell.
+    t.prefix("|")
+    t.status("a shell opens beside the editor", r"^ work:0\.2 ")
+    t.keys("pi", "Enter")
+    t.expect("and runs an agent", r"│ready")
+    before, hand_started = panes(), programs()
+    pick("work:0")
+    t.keys("C-x")
+    deadline = time.monotonic() + 5
+    while len(programs()) >= len(hand_started):
+        assert time.monotonic() < deadline, "C-x did not end it"
+        time.sleep(0.03)
+    assert panes() == before
+    print("ok    C-x ends it")
+    t.close("the picker closes")
+    t.keys("echo shell-$((40+2))", "Enter")
+    t.expect("and its shell is still there", r"│shell-42")
+    t.keys("exit", "Enter")
+    t.expect("the editor is left again", r"\Anvim in web: file *\n[^│─]*\Z")
+
+    # In its own session, sharing a window there.
+    launch("pi-1")
+    t.prefix("|")
+    t.expect("an agent's window is split", r"│ agent-web:0\.2 ", line=26)
+    t.keys("keys", "Enter")
+    t.expect("for another program", r"│keys:")
+    before = panes()
+    assert sorted(before.values()) == ["agent-web", "agent-web", "work"], before
+    t.prefix("h")
+    t.expect("the agent has the focus", r"│ agent-web:0\.1 ", line=26)
+    t.prefix("X")
+    t.expect("prefix X asks", r"^kill-\S+ pi-1\? \(y/n\)")
+    t.keys("y")
+    expect_closed("prefix X closes the agent and not the pane beside it", before)
+    t.expect("which stays in the popup", r"│ agent-web:0\.1 ", line=26)
+    t.expect("and still runs", r"│keys:")
+
+
 def main() -> None:
     for program in ("rex", "tmux"):
         if not shutil.which(program):
             sys.exit(f"{program} is required")
     chosen = sys.argv[1] if len(sys.argv) > 1 else None
-    if chosen not in (None, "main", "moving"):
+    if chosen not in (None, "main", "moving", "closing"):
         sys.exit(__doc__)
-    for name in ("main", "moving"):
+    for name in ("main", "moving", "closing"):
         if chosen in (None, name):
             run_scenario(name)
     print("all passed")
@@ -866,6 +993,9 @@ def run_scenario(chosen: str) -> None:
         try:
             if chosen == "moving":
                 moving_scenario(t)
+                return
+            if chosen == "closing":
+                closing_scenario(t)
                 return
             scenario(t)
             if shutil.which("sshd", path=SSHD_PATH):

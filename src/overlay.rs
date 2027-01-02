@@ -123,6 +123,10 @@ pub enum ConfirmAction {
         session_id: String,
         block_ids: Vec<String>,
     },
+    Pane {
+        session_id: String,
+        block_id: String,
+    },
     Window {
         session_id: String,
         window_id: String,

@@ -2130,7 +2130,24 @@ impl App {
         // In a repository's agent session these would affect every agent, and the
         // session is found by its name.
         let action = match action {
-            Action::KillSession if agents::is_managed(&label) => Action::KillWindow,
+            Action::KillSession if agents::is_managed(&label) => {
+                // Only the agent, as its window can hold other panes too.
+                let (Some(focused), Some(window)) = (focused, window) else {
+                    return;
+                };
+                let agent = self.agents.by_block.get(&focused);
+                let name = match agent {
+                    Some(agent) => self.profile(&focused, agent).name,
+                    None => self.window_name(&window),
+                };
+                let what = if agent.is_some() { "agent" } else { "pane" };
+                let action = ConfirmAction::Pane {
+                    session_id,
+                    block_id: focused,
+                };
+                self.ask(&format!("kill-{what} {name}? (y/n) "), action);
+                return;
+            }
             Action::RenameSession if agents::is_managed(&label) => Action::RenameWindow,
             action => action,
         };
@@ -2550,6 +2567,10 @@ impl App {
                     self.close_block(&session_id, &block_id);
                 }
             }
+            ConfirmAction::Pane {
+                session_id,
+                block_id,
+            } => self.close_block(&session_id, &block_id),
             ConfirmAction::Window {
                 session_id,
                 window_id,

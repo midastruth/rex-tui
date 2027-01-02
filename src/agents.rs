@@ -124,6 +124,12 @@ impl Agents {
                 self.seen.insert(block_id.to_string());
             }
         }
+        // A script can hide its name. Then the process that reported tells.
+        let child = process["child"]["pid"].as_u64();
+        let reported_itself = child.is_some()
+            && records
+                .iter()
+                .any(|record| record["owner"]["pid"].as_u64() == child);
         let previous = self.by_block.get(block_id);
         let was = previous.map_or(State::Unknown, |agent| agent.state);
         if reported != State::Done {
@@ -145,7 +151,7 @@ impl Agents {
             state,
             changed,
             cwd: foreground["cwd"].as_str().unwrap_or_default().to_string(),
-            owns_terminal: runs_tool(&process["child"]).is_some(),
+            owns_terminal: reported_itself || runs_tool(&process["child"]).is_some(),
         };
         self.by_block.insert(block_id.to_string(), agent);
     }
@@ -415,6 +421,23 @@ mod tests {
         let long = tag("审查", &format!("/srv/{}", "目录/".repeat(60)), "/home/me");
         assert_eq!(long.chars().count(), TAG_LENGTH);
         assert_eq!(read_tag(&long, "/home/me"), Some(("审查".into(), None)));
+    }
+
+    #[test]
+    fn a_shell_that_runs_an_agent_is_not_the_agents_terminal() {
+        let owns = |child: Value, owner: u64| {
+            let process = json!({"child": child, "foreground": {"pid": 7, "name": "bash"}});
+            let status = json!({"records": [
+                {"state": "idle", "effective_app": "pi", "owner": {"pid": owner}},
+            ]});
+            let mut agents = Agents::default();
+            agents.update("s", "b", &process, &status, false);
+            agents.by_block["b"].owns_terminal
+        };
+        assert!(owns(json!({"pid": 7, "name": "bash"}), 7));
+        assert!(owns(json!({"pid": 5, "script": "/opt/bin/pi"}), 7));
+        assert!(!owns(json!({"pid": 5, "name": "bash"}), 7));
+        assert!(!owns(json!(null), 7));
     }
 
     #[test]
